@@ -4,8 +4,14 @@
 //! differences.
 
 mod app;
+mod waveout;
+mod wavein;
+mod swmixwin;
+mod gtrwin;
 mod clip;
 mod cursors;
+mod helpwin;
+mod history;
 mod icons;
 mod jobwin;
 mod listwin;
@@ -21,6 +27,8 @@ mod staff;
 mod staff_svg;
 pub mod platform;
 mod player;
+#[cfg(all(feature = "sc88", not(target_arch = "wasm32")))]
+mod sc88;
 mod xged;
 mod xfwin;
 pub mod version;

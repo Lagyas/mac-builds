@@ -49,6 +49,28 @@ const msg = t => document.getElementById('msg').textContent = t;
 // ---- the files the app reads from the XGworks folder ----
 // midi-file-editor.html (optional, the user's own): PSR-SX900 / SC-8850 voices for the XGM Editor
 const ROOT = ['XGworks.exe', 'XGEditor.dll', 'ws.ini', 'DrvShortName.ini', 'Trk.ini', 'midi-file-editor.html'];
+// SW1000XG Mixer (its bitmaps and audio presets) and the Articulation job's templates
+const OPTIONAL = ['SwMixer.dll', 'SwAd1.ini', 'SwAd2.ini', 'lo.chd', 'hi1.chd', 'hi2.chd'];
+const ART = {
+  Turn: ['turn01', 'turn02', 'turn04', 'turn05', 'turn06', 'turn08', 'turn10'],
+  TenkaiTurn: ['turn03', 'turn07', 'turn09', 'turn11', 'turn27'],
+  PrallTriller: ['mord01', 'mord02', 'mord11', 'mord13'],
+  FukuPrallTriller: ['mord03', 'mord04', 'mord07', 'mord08', 'mord09', 'mord10', 'mord17', 'mord20'],
+  Mordent: ['mord05', 'mord23', 'mord24'],
+  FukuMordent: ['mord06', 'mord25', 'mord28'],
+  Trill: ['tril01', 'tril02', 'tril03', 'tril04', 'tril05', 'tril06', 'tril07'],
+  Trml: ['trml01', 'trml03'],
+};
+// the Guitar Arranger's pitch bend techniques (XG4\Pb)
+const PB_SIZES = ['Q_1', 'Q_2', '1H_1', '1H_2', '1W_1', '1W_2', '1WH_1', '1WH_2', '2W_1', '2W_2'];
+const PB_SLIDES = ['1H', '1W', '1WH', '2W', '2WH', '3W', '3WH', '4W', '4WH', '5W', '5WH', '6W'];
+const PB = {
+  ChoU: PB_SIZES, ChoD: PB_SIZES, ChoUD: PB_SIZES, HOn: PB_SIZES.slice(2, 8), POff: PB_SIZES.slice(2, 8), Tril: PB_SIZES.slice(2, 8),
+  SlideU: PB_SLIDES, SlideD: PB_SLIDES, BottleU: PB_SLIDES, BottleD: PB_SLIDES,
+  Vib: ['1', '4', '8', '16'], BottleVib: ['1', '4', '8'], ArmU: ['6W'], ArmD: ['6W'],
+};
+const pbFiles = () => Object.entries(PB).flatMap(([d, fs]) => fs.map(f => `Pb/${d}/${f}.mid`));
+const artFiles = () => Object.entries(ART).flatMap(([d, fs]) => fs.map(f => `ArtData/${d}/${f}.MID`));
 const text = b => new TextDecoder('latin1').decode(b);
 function section(ini, name) {
   const out = [];
@@ -70,6 +92,7 @@ async function collect(get) {
   const ws = files.get('ws.ini');
   if (!ws) return null;
   await Promise.all(voiceFiles(ws).map(put));
+  await Promise.all([...OPTIONAL, ...artFiles(), ...pbFiles()].map(put));
   const xe = await put('XGEditor/xgeditor.ini');
   if (xe) await Promise.all(editorFiles(xe).map(put));
   return files;

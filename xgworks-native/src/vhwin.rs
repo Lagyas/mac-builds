@@ -461,7 +461,7 @@ impl App {
             self.locate(t);
         }
         if let Some(a) = act {
-            self.tv_snapshot();
+            self.tv_snapshot("Vocal Harmony");
             let ch = st.ch;
             st.report = match a {
                 VhAct::Fix => format!("CH {}: {} velocities set to 1, one CC 7 = 1 before the first note.", ch + 1, vh::fix_channel(&mut self.edit, ch)),

@@ -118,7 +118,7 @@ impl App {
             if let Some(pos) = resp.interact_pointer_pos() {
                 match (self.tv_tool, hit(pos.x)) {
                     (super::TvTool::Eraser, Some((ti, i, _))) => {
-                        self.tv_snapshot();
+                        self.tv_snapshot("Delete chord event");
                         self.edit[ti].others.remove(i);
                         self.chord_sel.clear();
                         self.song_edited();
@@ -145,7 +145,7 @@ impl App {
                 if !self.chord_sel.contains(&(ti, i)) {
                     self.chord_sel = vec![(ti, i)];
                 }
-                self.tv_snapshot();
+                self.tv_snapshot("Move chord event");
                 self.chord_drag = Some(t);
             }
         }
@@ -168,7 +168,7 @@ impl App {
         }
         // Del removes the selected chords
         if !self.chord_sel.is_empty() && !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)) {
-            self.tv_snapshot();
+            self.tv_snapshot("Delete chord event");
             let mut sel = std::mem::take(&mut self.chord_sel);
             sel.sort_by(|a, b| b.cmp(a));
             for (ti, i) in sel {
@@ -190,7 +190,7 @@ impl App {
                 ui.close_menu();
             }
             if ui.button("Clear (delete all chords)").clicked() {
-                self.tv_snapshot();
+                self.tv_snapshot("Delete chord event");
                 for t in self.edit.iter_mut() {
                     t.others.retain(|e| !matches!(e, Event::Meta { mtype: 0x7F, data, .. } if xf_chord(data).is_some()));
                 }
@@ -298,7 +298,7 @@ impl App {
             let tick = self.time_map().from_mbc(d.pos[0], d.pos[1], d.pos[2]);
             let data = d.data();
             let msg = format!("Chord {} at {:04}:{}:{:03}.", d.name(), d.pos[0], d.pos[1], d.pos[2]);
-            self.tv_snapshot();
+            self.tv_snapshot("Insert chord event");
             match d.edit {
                 Some((ti, i)) => {
                     if let Some(Event::Meta { t, data: dd, .. }) = self.edit.get_mut(ti).and_then(|tr| tr.others.get_mut(i)) {

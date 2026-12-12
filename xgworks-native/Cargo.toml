@@ -1,6 +1,6 @@
 [package]
 name = "xgworks-native"
-version = "0.29.2"
+version = "0.46.0"
 edition = "2021"
 description = "XGWorks NextGen — XGworks-style editor/player for .XWS / .MID (egui) on xgworks-core; native desktop and, via ../xgworks-web, the browser"
 
@@ -19,6 +19,17 @@ web-time = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 midir = "0.10"
+cpal = { version = "0.15", optional = true }
+
+[features]
+# WAVE tracks' sound through the system audio output (cpal; on Linux it
+# needs the ALSA development files). Off: WAVE tracks show and save, silent.
+default = ["wave"]
+wave = ["dep:cpal"]
+# The emulated Roland Sound Canvas (88emu by The Usual Suspects, GPLv3) as a
+# MIDI output; needs the built 88lib (see build_sc88.ps1 / build_sc88.sh).
+# A program built with it is GPLv3.
+sc88 = ["dep:cpal"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

@@ -669,7 +669,7 @@ impl App {
         }
         if d.mode == DrumParam::Velo && !sets.is_empty() {
             if drag_start || !d.velo_drag {
-                self.tv_snapshot();
+                self.tv_snapshot("Change velocity");
             }
             for k in &keys {
                 d.velo_orig.entry(k.note).or_insert(k.velocity);
@@ -682,7 +682,7 @@ impl App {
         if reset {
             if d.mode == DrumParam::Velo {
                 if !d.velo_orig.is_empty() {
-                    self.tv_snapshot();
+                    self.tv_snapshot("Change velocity");
                 }
                 for (note, v) in d.velo_orig.clone() {
                     self.drum_set(part, DrumParam::Velo, note, v);

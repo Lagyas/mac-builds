@@ -95,7 +95,7 @@ fn dump(data: &[u8]) {
                 }
                 s4wt += 1;
             }
-            b"S4ST" => println!("[{:#08x}] S4ST (trailer)  len={}", c.offset, c.payload.len()),
+            b"S4ST" => println!("[{:#08x}] S4ST (style track)  len={}", c.offset, c.payload.len()),
             _ => println!("[{:#08x}] {}  len={}  (unrecognized)", c.offset, tag, c.payload.len()),
         }
     }

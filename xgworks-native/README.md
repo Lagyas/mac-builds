@@ -17,6 +17,26 @@ Features:
 Edits go through `xgworks-core`'s editable model (`edit_model` → `EditTrack`/
 `EditNote` → `write_xws` / `write_mid`), which is covered by round-trip tests.
 
+## Sound Canvas module (88emu) — optional
+
+With the cargo feature `sc88` the emulated **Roland Sound Canvas** of The Usual
+Suspects' **88emu** (GPLv3, github.com/dsp56300/gearmulator) is built in: the
+original firmware on emulated chips (SC-55, SC-55mkII, SC-88, SC-88VL,
+SC-88Pro, SC-8820, SC-8850, MT-32 …). Every device whose ROM images are found
+is one more MIDI output, "88emu SC-88Pro"; the sound goes to the default audio
+output. The ROMs are not included: choose their folder in **Preferences →
+Sound Canvas module** (88emuPlayer's folder, `Documents/The Usual
+Suspects/88emuPlayer`, and `roms` next to the app are searched too).
+
+```
+powershell -ExecutionPolicy Bypass -File build_sc88.ps1   # Windows (VS Build Tools, CMake, Ninja)
+sh build_sc88.sh                                          # macOS / Linux
+```
+
+The scripts fetch gearmulator into `../_sc88`, build its `88lib` with CMake and
+link it (`EMU88_LIB_DIR`). **A program built with `sc88` is GPLv3.** Without
+the feature nothing changes.
+
 ## Run
 
 ```sh

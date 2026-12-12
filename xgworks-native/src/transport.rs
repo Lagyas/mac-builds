@@ -70,6 +70,41 @@ impl App {
         self.song_pos = tick.min(self.total_ticks);
         if self.playing && !self.monitoring {
             self.play();
+        } else if self.rec_set.midi_chase {
+            self.chase_out(self.song_pos);
+        }
+    }
+
+    /// Record / Play settings > "Play note when changing voice" (registry
+    /// "MIDI Chase"): the program changes, controllers, pitch bend and SysEx
+    /// in force at `tick` go out at once, each on its track's port.
+    pub(super) fn chase_out(&mut self, tick: u32) {
+        if self.edit.is_empty() || self.out_names.is_empty() {
+            return;
+        }
+        let tm = self.time_map();
+        let start = tm.to_ms(tick);
+        if start <= 0.0 {
+            return;
+        }
+        super::ensure_style_tables(&self.edit);
+        let plan = xgworks_core::edit_playback_plan(&self.edit, self.ppqn);
+        let mut n = 0;
+        for (t, k, m) in from_position(plan, start) {
+            if t > 0.0 {
+                break;
+            }
+            if m.first().is_some_and(|&b| b & 0xF0 == 0x80 || b & 0xF0 == 0x90) {
+                continue;
+            }
+            let dev = self.edit.get(k).map_or(self.sel_out, |tr| self.port_device(tr.port()));
+            if crate::player::open_device(&self.midi, dev) {
+                crate::player::send_dev(&self.midi, dev, &m);
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.status = format!("Sent the state at {} ({n} messages).", self.loc_label(tick));
         }
     }
 
@@ -274,6 +309,8 @@ impl App {
                     ui.end_row();
                 }
             });
+            #[cfg(all(feature = "sc88", not(target_arch = "wasm32")))]
+            self.sc88_prefs(ui);
             if !crate::platform::xg4_found() {
                 ui.separator();
                 ui.label(egui::RichText::new(crate::platform::data_help("XGworks data not found.")).color(egui::Color32::from_rgb(200, 60, 0)));
@@ -281,6 +318,51 @@ impl App {
             ui.label(egui::RichText::new("Keys: Space play/stop · numpad 0 start · 1 L · 3 R · 2 back · − loop · + REC").small());
         });
         self.show_prefs = open;
+    }
+
+    /// Preferences: the emulated Sound Canvas modules (88emu) — the ROM
+    /// folder, which devices were found, what a missing one needs.
+    #[cfg(all(feature = "sc88", not(target_arch = "wasm32")))]
+    fn sc88_prefs(&mut self, ui: &mut egui::Ui) {
+        use crate::sc88;
+        ui.separator();
+        ui.strong(format!("Sound Canvas module (88emu {})", sc88::version()));
+        ui.horizontal(|ui| {
+            ui.label("ROM folder");
+            let dirs = sc88::rom_dirs();
+            let shown = dirs.first().map_or("none".into(), |d| d.display().to_string());
+            ui.label(egui::RichText::new(shown).monospace()).on_hover_text(
+                dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("\n"),
+            );
+            if ui.button("Choose…").clicked() {
+                if let Some(d) = rfd::FileDialog::new().set_title("Folder with the Sound Canvas ROM images").pick_folder() {
+                    sc88::set_rom_dir(&d);
+                    self.refresh_outputs();
+                    self.status = format!("Sound Canvas ROMs: {}", d.display());
+                }
+            }
+            if ui.button("Rescan").on_hover_text("Look for ROM images again").clicked() {
+                sc88::rescan();
+                self.refresh_outputs();
+            }
+        });
+        egui::CollapsingHeader::new("Devices").id_source("sc88_devs").show(ui, |ui| {
+            for (id, name, ok) in sc88::all_devices() {
+                if ok {
+                    ui.label(format!("✔ {name} — output \"88emu {name}\""));
+                } else {
+                    ui.label(egui::RichText::new(format!("✘ {name}")).weak()).on_hover_text(sc88::describe_roms(id));
+                }
+            }
+        });
+        let st = sc88::status();
+        if !st.is_empty() {
+            ui.label(egui::RichText::new(st).small());
+        }
+        ui.label(
+            egui::RichText::new("A found device is one more MIDI output; choose it in the toolbar or for a port. The ROMs are not included — your own dumps; 88emuPlayer's ROM folder is used too.")
+                .small(),
+        );
     }
 }
 

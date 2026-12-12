@@ -289,8 +289,10 @@ pub struct RollState {
     ppqn: u32,
     /// Edit cursor (paste position), set by clicking the ruler or empty grid.
     cursor: u32,
-    undo: Vec<(Vec<EditNote>, Vec<Event>)>,
-    redo: Vec<(Vec<EditNote>, Vec<Event>)>,
+    /// Steps made this frame, for the song's history (the app takes them).
+    pub history_out: Vec<crate::history::Step>,
+    /// Ctrl+Z (true) / Ctrl+Y (false) pressed here: the app walks the history.
+    pub undo_req: Option<bool>,
     /// Some = Drum window (rows = drum instruments), refreshed by the app.
     pub drum: Option<DrumMap>,
     /// Some = Staff window (notation), refreshed by the app.
@@ -358,8 +360,8 @@ impl RollState {
             fitted: false,
             ppqn: 480,
             cursor: 0,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            history_out: Vec::new(),
+            undo_req: None,
             drum: None,
             staff: None,
             export_req: false,
@@ -379,6 +381,8 @@ pub struct RollCtx<'a> {
     pub markers: &'a [(u32, String)],
     pub track_names: &'a [String],
     pub play_tick: Option<f32>,
+    /// Record / Play settings ▸ Scroll: the view pages along with the playhead.
+    pub follow: bool,
     /// Shared note clipboard (all piano rolls): notes relative to tick 0.
     pub clipboard: &'a std::cell::RefCell<Vec<EditNote>>,
     /// Play a note of the track for monitoring (note, velocity).
@@ -436,12 +440,26 @@ fn sort_notes(notes: &mut Vec<EditNote>, sel: &mut Vec<usize>) {
 }
 
 impl RollState {
-    fn snapshot(&mut self, tr: &EditTrack) {
-        self.undo.push((tr.notes.clone(), tr.others.clone()));
-        if self.undo.len() > 200 {
-            self.undo.remove(0);
+    /// The track's notes / events before an edit named `name` (XGworks'
+    /// undo names), handed to the song's history.
+    fn snapshot(&mut self, tr: &EditTrack, name: &str) {
+        let snap = crate::history::Snap::Tracks(vec![(self.track, tr.notes.clone(), tr.others.clone())]);
+        self.history_out.push(crate::history::Step { name: name.into(), snap });
+    }
+
+    /// After the song's history was walked: indices may point elsewhere.
+    pub fn after_undo(&mut self) {
+        self.sel.clear();
+    }
+
+    /// Length of the notes the pencil (and step recording) enters: the note
+    /// palette's, else the quantize step (at least a 16th).
+    pub fn pencil_len(&self, ppqn: u32) -> u32 {
+        if self.note_len > 0 {
+            (ppqn * self.note_len / 12).max(1)
+        } else {
+            self.step(ppqn).max(ppqn / 4)
         }
-        self.redo.clear();
     }
 }
 
@@ -563,6 +581,13 @@ impl RollState {
         }
 
         let gx0 = avail.left() + KEY_W;
+        // Scroll: a playhead leaving the view turns the page
+        if let (true, Some(t)) = (cx.follow, cx.play_tick) {
+            let page = ((notes.right() - gx0) / self.px_per_tick).max(1.0);
+            if t < self.t0 || t >= self.t0 + page * 0.95 {
+                self.t0 = t.max(0.0);
+            }
+        }
         let (t0, ppt) = (self.t0, self.px_per_tick);
         let x_of = move |t: u32| gx0 + (t as f32 - t0) * ppt;
         let tick_of = move |x: f32| ((x - gx0) / ppt + t0).max(0.0) as u32;
@@ -769,7 +794,7 @@ impl RollState {
         if resp.secondary_clicked() || (resp.clicked() && self.tool == Tool::Eraser) {
             if let Some(pos) = resp.interact_pointer_pos() {
                 if let Some(i) = hit(pos, &tr.notes) {
-                    self.snapshot(tr);
+                    self.snapshot(tr, "Delete event");
                     tr.notes.remove(i);
                     self.sel.clear();
                     changed = true;
@@ -791,7 +816,7 @@ impl RollState {
                     }
                     None if self.tool == Tool::Pencil => {
                         // click on empty grid with the pencil: one note of the quantize length
-                        self.snapshot(tr);
+                        self.snapshot(tr, "Insert event");
                         let raw = tick_of(pos.x);
                         let st = if step <= 1 { raw } else { raw / step * step };
                         let pitch = rp(pitch_of(pos.y));
@@ -827,7 +852,7 @@ impl RollState {
                         if !self.sel.contains(&i) {
                             self.sel = if shift || ctrl_m { let mut v = self.sel.clone(); v.push(i); v } else { vec![i] };
                         }
-                        self.snapshot(tr);
+                        self.snapshot(tr, "Move event");
                         let n = &tr.notes[i];
                         self.drag = if near_end(pos, n) {
                             Drag::Resize { anchor: i, dlen: (n.tick + n.dur) as i64 - raw as i64 }
@@ -898,7 +923,7 @@ impl RollState {
         if resp.drag_stopped() {
             match self.drag {
                 Drag::Create { pitch, start, cur } => {
-                    self.snapshot(tr);
+                    self.snapshot(tr, "Insert event");
                     tr.notes.push(EditNote { tick: start, dur: cur - start, pitch, vel: self.new_vel });
                     self.sel = vec![tr.notes.len() - 1];
                     changed = true;
@@ -909,7 +934,7 @@ impl RollState {
                         let hits: Vec<usize> = (0..tr.notes.len()).filter(|&i| note_rect(&tr.notes[i]).intersects(r)).collect();
                         if self.tool == Tool::Eraser {
                             if !hits.is_empty() {
-                                self.snapshot(tr);
+                                self.snapshot(tr, "Delete event");
                                 let mut k = 0;
                                 tr.notes.retain(|_| {
                                     k += 1;
@@ -946,7 +971,7 @@ impl RollState {
                     self.new_vel = vel;
                     // and the selected notes, like the original (Caps Lock off)
                     if !self.sel.is_empty() {
-                        self.snapshot(tr);
+                        self.snapshot(tr, "Change velocity");
                         for &i in &self.sel {
                             if let Some(n) = tr.notes.get_mut(i) {
                                 n.vel = vel;
@@ -979,7 +1004,7 @@ impl RollState {
                 crate::clip::announce(ui.ctx(), "notes");
             }
             if (ek.cut || del) && !self.sel.is_empty() {
-                self.snapshot(tr);
+                self.snapshot(tr, if ek.cut { "Cut event" } else { "Delete event" });
                 let sel = std::mem::take(&mut self.sel);
                 let mut k = 0;
                 tr.notes.retain(|_| {
@@ -989,7 +1014,7 @@ impl RollState {
                 changed = true;
             }
             if ek.paste && !cx.clipboard.borrow().is_empty() {
-                self.snapshot(tr);
+                self.snapshot(tr, "Paste event");
                 let base = tr.notes.len();
                 let clip = cx.clipboard.borrow().clone();
                 let len = clip.iter().map(|n| n.tick + n.dur).max().unwrap_or(0);
@@ -1002,21 +1027,13 @@ impl RollState {
                 changed = true;
             }
             if ek.undo {
-                if let Some((n, o)) = self.undo.pop() {
-                    self.redo.push((std::mem::replace(&mut tr.notes, n), std::mem::replace(&mut tr.others, o)));
-                    self.sel.clear();
-                    changed = true;
-                }
+                self.undo_req = Some(true);
             }
             if ek.redo {
-                if let Some((n, o)) = self.redo.pop() {
-                    self.undo.push((std::mem::replace(&mut tr.notes, n), std::mem::replace(&mut tr.others, o)));
-                    self.sel.clear();
-                    changed = true;
-                }
+                self.undo_req = Some(false);
             }
             if !self.sel.is_empty() && (up || down || left || right) {
-                self.snapshot(tr);
+                self.snapshot(tr, "Move event");
                 let dp: i32 = if up { 1 } else if down { -1 } else { 0 } * if shift { 12 } else { 1 };
                 let dt: i64 = if right { step.max(1) as i64 } else if left { -(step.max(1) as i64) } else { 0 };
                 for &i in &self.sel {
@@ -1065,7 +1082,7 @@ impl RollState {
             });
             self.repeat = Some(r);
             if act == 1 && r[1] > r[0] {
-                self.snapshot(tr);
+                self.snapshot(tr, "Paste event");
                 let (s0, s1, at) = ((r[0] - 1) * bar, (r[1] - 1) * bar, (r[2] - 1) * bar);
                 let len = s1 - s0;
                 let src: Vec<EditNote> = if self.sel.is_empty() {
@@ -1384,7 +1401,7 @@ impl RollState {
                     }
                 }
             };
-            self.snapshot(tr);
+            self.snapshot(tr, "Insert event");
             if ctl == Ctl::Velocity {
                 for n in tr.notes.iter_mut() {
                     let hit = if t_from == t_to { (n.tick as i64 - t_from as i64).abs() <= (4.0 / 0.25) as i64 } else { n.tick >= t_from && n.tick <= t_to };

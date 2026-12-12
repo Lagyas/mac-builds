@@ -7,23 +7,51 @@
 mod imp {
     use midir::{MidiOutput, MidiOutputConnection};
 
-    pub fn output_names() -> Vec<String> {
+    fn port_names() -> Vec<String> {
         let Ok(out) = MidiOutput::new("xgworks-list") else { return Vec::new() };
         out.ports().iter().map(|p| out.port_name(p).unwrap_or_else(|_| "?".into())).collect()
     }
 
-    pub struct Conn(MidiOutputConnection);
+    /// The MIDI ports, then (with the `sc88` feature) the emulated Sound
+    /// Canvas modules whose ROMs were found.
+    pub fn output_names() -> Vec<String> {
+        #[allow(unused_mut)]
+        let mut v = port_names();
+        #[cfg(feature = "sc88")]
+        v.extend(crate::sc88::outputs().into_iter().map(|o| o.1));
+        v
+    }
+
+    pub enum Conn {
+        Midi(MidiOutputConnection),
+        #[cfg(feature = "sc88")]
+        Emu(crate::sc88::Emu),
+    }
 
     pub fn connect(dev: usize) -> Option<Conn> {
         let out = MidiOutput::new("xgworks").ok()?;
         let ports = out.ports();
-        let port = ports.get(dev)?;
-        out.connect(port, "xgworks").ok().map(Conn)
+        match ports.get(dev) {
+            Some(port) => out.connect(port, "xgworks").ok().map(Conn::Midi),
+            #[cfg(feature = "sc88")]
+            None => {
+                let (id, name) = crate::sc88::outputs().into_iter().nth(dev - ports.len())?;
+                Some(Conn::Emu(crate::sc88::Emu::open(id, name)))
+            }
+            #[cfg(not(feature = "sc88"))]
+            None => None,
+        }
     }
 
     impl Conn {
         pub fn send(&mut self, bytes: &[u8]) {
-            let _ = self.0.send(bytes);
+            match self {
+                Conn::Midi(c) => {
+                    let _ = c.send(bytes);
+                }
+                #[cfg(feature = "sc88")]
+                Conn::Emu(e) => e.send(bytes),
+            }
         }
 
         /// Send at `_at_ms` (the player's clock); natively the player thread
@@ -94,8 +122,8 @@ mod imp {
 
 pub use imp::*;
 
-/// MIDI input (recording, MIDI thru): natively through midir; the browser
-/// build has no input yet.
+/// MIDI input (recording, MIDI thru, XG bulk dumps): natively through midir,
+/// in the browser through Web MIDI.
 #[cfg(not(target_arch = "wasm32"))]
 mod input {
     use midir::{MidiInput, MidiInputConnection};
@@ -117,14 +145,55 @@ mod input {
     }
 }
 
+/// MIDI input in the browser: the Web MIDI inputs of the access the page
+/// asked for (with SysEx, so XG bulk dumps arrive whole); a message goes to
+/// the callback as it comes (`onmidimessage`), clock and active sensing left out.
 #[cfg(target_arch = "wasm32")]
 mod input {
-    pub fn input_names() -> Vec<String> {
-        Vec::new()
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen(inline_js = r#"
+        function ins() { const a = globalThis.xgwMidi; return a ? [...a.inputs.values()] : []; }
+        export function midi_in_names() { return ins().map(i => i.name); }
+        export function midi_in_open(i, cb) {
+            const p = ins()[i];
+            if (!p) return false;
+            p.onmidimessage = e => {
+                const d = e.data;
+                if (!d || !d.length || d[0] === 0xF8 || d[0] === 0xFE) return;
+                try { cb(d); } catch (err) { console.warn('MIDI in', err); }
+            };
+            if (p.open) p.open().catch(() => {});
+            return true;
+        }
+        export function midi_in_close(i) { const p = ins()[i]; if (p) p.onmidimessage = null; }
+    "#)]
+    extern "C" {
+        fn midi_in_names() -> Vec<String>;
+        fn midi_in_open(i: usize, cb: &Closure<dyn FnMut(Vec<u8>)>) -> bool;
+        fn midi_in_close(i: usize);
     }
-    pub struct InConn;
-    pub fn connect_input(_dev: usize, _f: impl FnMut(&[u8]) + Send + 'static) -> Option<InConn> {
-        None
+
+    pub fn input_names() -> Vec<String> {
+        midi_in_names()
+    }
+
+    /// An open input; dropping it stops the messages.
+    pub struct InConn {
+        dev: usize,
+        _cb: Closure<dyn FnMut(Vec<u8>)>,
+    }
+
+    impl Drop for InConn {
+        fn drop(&mut self) {
+            midi_in_close(self.dev);
+        }
+    }
+
+    /// Open input `dev`; `f` gets every message.
+    pub fn connect_input(dev: usize, mut f: impl FnMut(&[u8]) + Send + 'static) -> Option<InConn> {
+        let cb = Closure::wrap(Box::new(move |d: Vec<u8>| f(&d)) as Box<dyn FnMut(Vec<u8>)>);
+        midi_in_open(dev, &cb).then_some(InConn { dev, _cb: cb })
     }
 }
 

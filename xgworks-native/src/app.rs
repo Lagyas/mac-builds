@@ -204,18 +204,49 @@ struct App {
     saved_hash: u64,
     /// "Save changes?" is being asked before this command.
     ask_save: Option<fileops::After>,
+    /// File ▸ Recent Files (full paths, newest first; XGworks keeps 10).
+    recent: Vec<String>,
+    /// Setup ▸ Block Color Setup: colour 0–7 of the blocks per MIDI channel.
+    block_colors: [u8; 16],
+    /// The Block Color Setup dialog being edited.
+    block_color_dlg: Option<[u8; 16]>,
+    /// Setup ▸ Style Block Color Setup: colour 0–7 of the style blocks per
+    /// section group (Intro, Main, Fill, Ending, Solo, Break).
+    style_colors: [u8; 6],
+    style_color_dlg: Option<[u8; 6]>,
+    /// Help ▸ Contents / Search Topic window, open while Some.
+    help: Option<crate::helpwin::HelpState>,
     /// Exit confirmed: let the window close.
     quitting: bool,
     // ---- recording (record.rs)
     midi_in: Option<midiio::InConn>,
     in_dev: Option<usize>,
+    /// MIDI inputs present (refreshed with the outputs).
+    in_names: Vec<String>,
+    /// The input saved in the settings, by name (opened when present).
+    in_cfg: Option<String>,
+    /// Setup > MIDI Devices… window.
+    show_midi_setup: bool,
     in_buf: record::InBuf,
     thru: bool,
     thru_target: record::ThruTarget,
     metro: record::Metronome,
     rec_armed: bool,
+    /// Setup ▸ Record / Play settings (record.rs).
+    rec_set: record::RecSettings,
+    /// Step recording: keys held / chord gathered.
+    step: record::StepRec,
+    /// The Record / Play settings dialog being edited.
+    rec_dlg: Option<record::RecDlg>,
     recording: bool,
     rec_track: usize,
+    /// WAVE recording: the audio input while a WAVE track records; format
+    /// and folder of the Record / Play settings.
+    wave_rec: Option<crate::wavein::WaveRec>,
+    wave_stereo: bool,
+    wave_dir: String,
+    /// The Record / Play settings dialog's wave format / folder being edited.
+    rec_dlg_wave: (bool, String),
     take_start: Option<Instant>,
     /// Count-in before the song position (ms), playback is shifted by it.
     count_in_ms: f64,
@@ -272,6 +303,34 @@ struct App {
     chord_sel: Vec<(usize, usize)>,
     chord_dlg: Option<chordlane::ChordDlg>,
     chord_drag: Option<u32>,
+    /// S lane: selected style blocks (indices in time order), the style
+    /// clipboard (kept across songs), paste line, drag, Glue's first block,
+    /// pop-up menu, Properties dialogs.
+    style_sel: Vec<usize>,
+    style_clip: Vec<xgworks_core::style::StyleBlock>,
+    style_paste: Option<u32>,
+    style_drag: Option<stylelane::StyleDrag>,
+    style_bond: Option<usize>,
+    style_menu: Option<stylelane::StyleMenu>,
+    style_menu_at: egui::Pos2,
+    style_menu_new: bool,
+    style_dlg: Option<stylelane::StyleBlkDlg>,
+    style_trk_dlg: Option<stylelane::StyleTrkDlg>,
+    /// WAVE tracks: the sound playing, the decoded files (by path; None =
+    /// not found), Insert Wave File's dialog and where it goes.
+    wave_play: Option<crate::waveout::WavePlay>,
+    wave_cache: std::collections::HashMap<String, Option<Arc<xgworks_core::wave::Pcm>>>,
+    wave_pick: platform::PickedFiles,
+    wave_pick_at: Option<(usize, u32)>,
+    /// Plug-in ▸ SW1000XG Mixer: its state, window and Open dialog.
+    sw: crate::swmixwin::SwMixer,
+    show_sw: bool,
+    sw_pick: platform::PickedFiles,
+    /// Plug-in ▸ Guitar Arranger: its window and Grouping / Split dialog.
+    gtr: Option<crate::gtrwin::GtrWin>,
+    gtr_dlg: Option<crate::gtrwin::GroupDlg>,
+    /// Plug-in ▸ Auto Arranger.
+    aa: Option<aaglue::AaState>,
     /// Edit ▸ block command dialog.
     block_dlg: Option<blockops::BlockDlg>,
     demix_dlg: Option<demixdlg::DemixDlg>,
@@ -308,8 +367,11 @@ struct App {
     /// Block clipboard of the Track View.
     blk_clip: Vec<ClipBlock>,
     /// Track View undo / redo (whole-song snapshots).
-    tv_undo: Vec<Vec<EditTrack>>,
-    tv_redo: Vec<Vec<EditTrack>>,
+    /// The song's edit history (Undo / Redo / Edit ▸ History…), shared by
+    /// every window like XGworks' one undo list per document.
+    hist: crate::history::History,
+    /// Edit ▸ History… is open: the selected line (done?, index).
+    hist_dlg: Option<Option<(bool, usize)>>,
     xg: xged::XgEditor,
     mix: Vec<PartMix>,
     /// The Mixer window (16 channel strips + master, like XGworks').
@@ -377,15 +439,31 @@ impl App {
             file_path: None,
             saved_hash: 0,
             ask_save: None,
+            recent: Vec::new(),
+            block_colors: [0; 16],
+            block_color_dlg: None,
+            style_colors: [0; 6],
+            style_color_dlg: None,
+            help: None,
             quitting: false,
             midi_in: None,
             in_dev: None,
+            in_names: Vec::new(),
+            in_cfg: None,
+            show_midi_setup: false,
             in_buf: Default::default(),
             thru: true,
             thru_target: Default::default(),
             metro: Default::default(),
             rec_armed: false,
+            rec_set: Default::default(),
+            step: Default::default(),
+            rec_dlg: None,
             recording: false,
+            wave_rec: None,
+            wave_stereo: false,
+            wave_dir: String::new(),
+            rec_dlg_wave: (false, String::new()),
             rec_track: 0,
             take_start: None,
             count_in_ms: 0.0,
@@ -426,6 +504,26 @@ impl App {
             chord_sel: Vec::new(),
             chord_dlg: None,
             chord_drag: None,
+            style_sel: Vec::new(),
+            style_clip: Vec::new(),
+            style_paste: None,
+            style_drag: None,
+            style_bond: None,
+            style_menu: None,
+            style_menu_at: egui::Pos2::ZERO,
+            style_menu_new: false,
+            style_dlg: None,
+            style_trk_dlg: None,
+            wave_play: None,
+            wave_cache: Default::default(),
+            wave_pick: Default::default(),
+            wave_pick_at: None,
+            sw: Default::default(),
+            show_sw: false,
+            sw_pick: Default::default(),
+            gtr: None,
+            gtr_dlg: None,
+            aa: None,
             block_dlg: None,
             demix_dlg: None,
             tv_tool: TvTool::Arrow,
@@ -439,8 +537,8 @@ impl App {
             blk_sel: Vec::new(),
             paste_line: None,
             blk_clip: Vec::new(),
-            tv_undo: Vec::new(),
-            tv_redo: Vec::new(),
+            hist: Default::default(),
+            hist_dlg: None,
             xg: xged::XgEditor::new(),
             mix: Vec::new(),
             mx: mixwin::Mixer::new(platform::xg4_exe()),
@@ -461,6 +559,7 @@ impl App {
             app.parse_settings(&text);
         }
         app.refresh_outputs();
+        app.open_saved_input();
         if !cfg!(target_arch = "wasm32") && !platform::xg4_found() {
             app.show_prefs = true;
             app.status = platform::data_help("XGworks data not found.").lines().next().unwrap_or("").to_string();
@@ -470,6 +569,7 @@ impl App {
 
     fn refresh_outputs(&mut self) {
         self.out_names = midiio::output_names();
+        self.in_names = midiio::input_names();
         if self.sel_out >= self.out_names.len() {
             self.sel_out = 0;
         }
@@ -482,10 +582,38 @@ impl App {
     fn parse_settings(&mut self, text: &str) {
         let mut devs: Vec<String> = Vec::new();
         let mut num = 0usize;
+        let mut recent: Vec<(usize, String)> = Vec::new();
+        let mut section = "";
         for line in text.lines() {
+            if let Some(s) = line.trim().strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = s;
+                continue;
+            }
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
-            if k == "Midi Out Port Num" {
+            let color_n = k.strip_prefix("BlockColor").and_then(|n| n.parse::<usize>().ok());
+            if let (Some(n), "Style Block Color") = (color_n, section) {
+                if n < 6 {
+                    self.style_colors[n] = v.parse::<u8>().unwrap_or(0).min(7);
+                }
+            } else if k.starts_with("SwMix ") {
+                let n: u32 = v.parse().unwrap_or(0);
+                match k {
+                    "SwMix Port" => self.sw.port = n.min(127) as u8,
+                    "SwMix Dev" => self.sw.dev = n.min(15) as u8,
+                    "SwMix Track" => self.sw.track = (n as usize).clamp(1, 100),
+                    "SwMix Monitor" => self.sw.play_monitor = n != 0,
+                    _ => {}
+                }
+            } else if let Some(n) = color_n {
+                if n < 16 {
+                    self.block_colors[n] = v.parse::<u8>().unwrap_or(0).min(7);
+                }
+            } else if let Some(n) = k.strip_prefix("File").and_then(|n| n.parse::<usize>().ok()) {
+                if (1..=fileops::MAX_RECENT).contains(&n) && !v.is_empty() {
+                    recent.push((n, v.to_string()));
+                }
+            } else if k == "Midi Out Port Num" {
                 num = v.parse().unwrap_or(0);
             } else if let Some(n) = k.strip_prefix("Midi Out Dev").and_then(|n| n.parse::<usize>().ok()) {
                 if n >= 1 && n <= 16 {
@@ -541,12 +669,19 @@ impl App {
                 if let Some(su) = xged::XgSetup::from_line(v) {
                     self.xg.setup = su;
                 }
+            } else if k == "Midi In Dev" {
+                self.in_cfg = (!v.is_empty()).then(|| v.to_string());
+            } else if k == "Midi Thru" {
+                self.thru = v != "0";
+            } else if self.parse_rec_setting(k, v) {
             } else if k == "MIX OUTPORT" {
                 self.mix_port = v.parse::<u8>().unwrap_or(0).min(15);
             }
         }
         devs.resize(num.max(devs.len()), String::new());
         self.port_cfg = Some(devs);
+        recent.sort_by_key(|r| r.0);
+        self.recent = recent.into_iter().map(|r| r.1).collect();
     }
 
     /// Map the saved device names onto the devices present now.
@@ -590,6 +725,14 @@ impl App {
         for (k, d) in devs.iter().enumerate() {
             t += &format!("Midi Out Dev{}={d}\r\n", k + 1);
         }
+        // the input by name; one that is absent now stays as it was saved
+        let input = match self.in_dev {
+            Some(i) => self.in_names.get(i).cloned().unwrap_or_default(),
+            None if self.in_cfg.as_ref().is_some_and(|n| !self.in_names.contains(n)) => self.in_cfg.clone().unwrap_or_default(),
+            None => String::new(),
+        };
+        t += &format!("Midi In Dev={input}\r\nMidi Thru={}\r\n", u8::from(self.thru));
+        t += &self.rec_settings_text();
         t += &format!("[User Settings]\r\nMIX OUTPORT={}\r\nRewind Bars={}\r\n", self.mix_port, self.rewind_bars);
         t += &format!("XG Editor Setup={}\r\n", self.xg.setup.to_line());
         t += &format!("XGM Instrument={}\r\n", self.xgm_inst_key());
@@ -607,6 +750,28 @@ impl App {
         let f = self.list_font.borrow();
         if !f.0.is_empty() {
             t += &format!("Font={}\r\nFont Size={}\r\n", f.0, f.1);
+        }
+        // as XGworks' registry key "Block Color" (BlockColor0 = channel 1)
+        t += "[Block Color]\r\n";
+        for (ch, c) in self.block_colors.iter().enumerate() {
+            t += &format!("BlockColor{ch}={c}\r\n");
+        }
+        // as XGworks' registry key "Style Block Color" (0 Intro … 5 Break)
+        t += "[Style Block Color]
+";
+        for (k, c) in self.style_colors.iter().enumerate() {
+            t += &format!("BlockColor{k}={c}
+");
+        }
+        // the SW1000XG Mixer's setup (XGworks keeps it in SwMixer.ini [Setup])
+        t += &format!("[SW1000XG Mixer]\r\nSwMix Port={}\r\nSwMix Dev={}\r\nSwMix Track={}\r\nSwMix Monitor={}\r\n",
+            self.sw.port, self.sw.dev, self.sw.track, self.sw.play_monitor as u8);
+        // as XGworks' registry key "Recent File List" (File1 = newest)
+        if !self.recent.is_empty() {
+            t += "[Recent File List]\r\n";
+            for (k, p) in self.recent.iter().enumerate() {
+                t += &format!("File{}={p}\r\n", k + 1);
+            }
         }
         t
     }
@@ -632,6 +797,9 @@ impl App {
         let short = path.file_name().and_then(|s| s.to_str()).unwrap_or(name).to_string();
         self.load_model(model, ppqn, &short);
         self.file_path = if path.is_absolute() { Some(path.to_path_buf()) } else { None };
+        if path.is_absolute() {
+            self.add_recent(name);
+        }
         self.status = format!(
             "Loaded {short} — {} tracks, {} notes.",
             self.edit.iter().filter(|t| !t.conductor).count(),
@@ -647,8 +815,12 @@ impl App {
         self.trns_edit = None;
         self.blk_sel.clear();
         self.paste_line = None;
-        self.tv_undo.clear();
-        self.tv_redo.clear();
+        self.style_sel.clear();
+        self.style_paste = None;
+        self.style_dlg = None;
+        self.style_drag = None;
+        self.hist.clear();
+        self.hist_dlg = None;
         self.live_aud = Arc::new((0..model.len()).map(|_| AtomicBool::new(true)).collect());
         self.mix_trk = Arc::new((0..model.len()).map(|_| AtomicBool::new(true)).collect());
         self.edit = model;
@@ -742,11 +914,17 @@ impl App {
         };
         let from = if self.monitoring { 0 } else { self.song_pos };
         let tm = xgworks_core::listev::TimeMap::new(&tracks, ppqn);
+        ensure_style_tables(&tracks);
         let plan = edit_playback_plan(&tracks, ppqn);
         // Vocal Harmony window: the harmony channel heard aloud
         let plan = if self.monitoring { plan } else { self.vh_preview(plan) };
-        let msgs = transport::from_position(plan, tm.to_ms(from));
-        let msgs = self.add_clicks(msgs, &tm, from);
+        let pre = if self.monitoring { from } else { self.sound_from(&tm, from) };
+        let msgs = transport::from_position(plan, tm.to_ms(pre));
+        let msgs = self.add_clicks(msgs, &tm, from, pre);
+        // WAVE tracks start with the song: the count-in delays both alike
+        let shift = (self.count_in_ms - (tm.to_ms(from) - tm.to_ms(pre))).max(0.0);
+        let wave_from = tm.to_ms(pre) - shift;
+        let sounds = self.wave_sounds(&tracks, ppqn);
         self.play_from = from;
         self.play_tm = Some(tm);
         self.play_len_ms = if self.recording { f64::INFINITY } else { msgs.last().map_or(0.0, |m| m.0) };
@@ -757,6 +935,9 @@ impl App {
         }
         // each track plays on the device of its Port
         let mut devs: Vec<usize> = tracks.iter().map(|t| self.port_device(t.port())).collect();
+        // the style parts (tagged after the tracks by channel): their ports
+        let st = xgworks_core::style::style_trk(&tracks);
+        devs.extend((0..16).map(|c| self.port_device(st[xgworks_core::style::s4st::PORT + c])));
         let mut used: Vec<usize> = devs.clone();
         used.sort();
         used.dedup();
@@ -775,6 +956,7 @@ impl App {
         } else {
             (self.live_aud.clone(), self.mix_trk.clone())
         };
+        self.wave_play = crate::waveout::start(sounds, wave_from, aud.clone());
         self.player = Some(player::start(self.midi.clone(), msgs, devs.clone(), aud, self.chan_aud.clone(), mixed));
         self.play_start = Some(Instant::now());
         self.playing = true;
@@ -801,6 +983,7 @@ impl App {
         if let Some(p) = self.player.take() {
             p.stop();
         }
+        self.wave_play = None;
         self.playing = false;
         self.play_start = None;
     }
@@ -851,6 +1034,16 @@ mod record;
 mod transport_win;
 #[path = "chordlane.rs"]
 mod chordlane;
+#[path = "stylelane.rs"]
+mod stylelane;
+#[path = "wavetrack.rs"]
+mod wavetrack;
+#[path = "swmixglue.rs"]
+mod swmixglue;
+#[path = "gtrglue.rs"]
+mod gtrglue;
+#[path = "aaglue.rs"]
+mod aaglue;
 #[path = "blockops.rs"]
 mod blockops;
 #[path = "demixdlg.rs"]
@@ -877,11 +1070,33 @@ impl eframe::App for App {
         track_key_focus(ctx);
         self.file_keys(ctx);
         self.save_question(ctx);
+        self.history_dialog(ctx);
+        self.block_color_dialog(ctx);
+        self.style_color_dialog(ctx);
+        self.rec_settings_dialog(ctx);
+        // Help ▸ Contents (F1, as in the original)
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::F1) && i.modifiers.is_none()) {
+            self.help.get_or_insert_with(|| crate::helpwin::HelpState::new(false));
+        }
+        if let Some(h) = &mut self.help {
+            if !sub_window(ctx, "help", "XGWorks NextGen Help", [900.0, 620.0], |ui| h.ui(ui)) {
+                self.help = None;
+            }
+        }
+        if !ctx.wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) && self.rec_dlg.is_none() {
+            self.open_rec_settings();
+        }
         self.transport_keys(ctx);
         self.loop_check();
         self.xg_bulk_tick();
         self.record_tick();
+        // input arrives between frames: keep looking while something waits for
+        // it (step recording, an XG bulk dump), also when nothing else moves
+        if self.midi_in.is_some() && (self.rec_armed || self.xg_dlg.is_some()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(20));
+        }
         self.prefs_window(ctx);
+        self.midi_setup_window(ctx);
         self.transport_window(ctx);
         if cfg!(target_arch = "wasm32") && !self.playing {
             let now = ctx.input(|i| i.time);
@@ -917,12 +1132,31 @@ impl eframe::App for App {
                 let has = !self.edit.is_empty();
                 self.file_menu(ui);
                 ui.menu_button("Edit", |ui| {
-                    if ui.add_enabled(!self.tv_undo.is_empty(), egui::Button::new("Undo                   Ctrl+Z")).clicked() {
+                    let un = self.hist.undo_name().map(|n| format!("Undo: {n}")).unwrap_or_default();
+                    if ui.add_enabled(!self.hist.undo.is_empty(), egui::Button::new("Undo                   Ctrl+Z")).on_hover_text(un).clicked() {
                         self.tv_undo_redo(true);
                         ui.close_menu();
                     }
-                    if ui.add_enabled(!self.tv_redo.is_empty(), egui::Button::new("Redo                   Ctrl+Y")).clicked() {
+                    let rn = self.hist.redo_name().map(|n| format!("Redo: {n}")).unwrap_or_default();
+                    if ui.add_enabled(!self.hist.redo.is_empty(), egui::Button::new("Redo                   Ctrl+Y")).on_hover_text(rn).clicked() {
                         self.tv_undo_redo(false);
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(has, egui::Button::new("History...")).clicked() {
+                        self.hist_dlg = Some(None);
+                        ui.close_menu();
+                    }
+                    // the original's order (Menu.hlp Edit)
+                    ui.separator();
+                    if ui.add_enabled(has, egui::Button::new("Initialize Master Track"))
+                        .on_hover_text("Delete the master track's data except the tempo and time signature at its start")
+                        .clicked()
+                    {
+                        self.initialize_master();
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(has, egui::Button::new("Add Marker / Marker List…")).clicked() {
+                        self.markers_win.get_or_insert_with(markerwin::MarkerState::new);
                         ui.close_menu();
                     }
                     ui.separator();
@@ -933,13 +1167,10 @@ impl eframe::App for App {
                         self.open_chord_dialog(t);
                         ui.close_menu();
                     }
-                    if ui.add_enabled(has, egui::Button::new("Add Marker / Marker List…")).clicked() {
-                        self.markers_win.get_or_insert_with(markerwin::MarkerState::new);
-                        ui.close_menu();
-                    }
+                    self.repeat_chord_item(ui);
                     ui.separator();
                     if ui.add_enabled(has, egui::Button::new("Remove Diacritics (Lyrics)")).on_hover_text("Every lyric and text event of the song without č ř ů … (Windows-1250; undo-able)").clicked() {
-                        self.tv_snapshot();
+                        self.tv_snapshot("Remove Diacritics");
                         let enc = self.lyrics.as_ref().map_or(lyricwin::Enc::Cp1250, |l| l.enc());
                         let n = lyricwin::strip_song_diacritics(&mut self.edit, enc);
                         self.song_edited();
@@ -972,6 +1203,18 @@ impl eframe::App for App {
                     }
                     if ui.button("Importer").clicked() {
                         self.importer.get_or_insert_with(pluginwin::Importer::new);
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(!self.edit.is_empty(), egui::Button::new("Auto Arranger")).clicked() {
+                        self.open_auto_arranger();
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(!self.edit.is_empty(), egui::Button::new("Guitar Arranger")).clicked() {
+                        self.open_guitar_arranger();
+                        ui.close_menu();
+                    }
+                    if ui.button("SW1000XG Mixer").clicked() {
+                        self.show_sw = true;
                         ui.close_menu();
                     }
                 });
@@ -1034,6 +1277,15 @@ impl eframe::App for App {
                     ui.label(egui::RichText::new("For the track selected in the Track View").small());
                 });
                 ui.menu_button("Help", |ui| {
+                    if ui.button("Contents                F1").clicked() {
+                        self.help.get_or_insert_with(|| crate::helpwin::HelpState::new(false));
+                        ui.close_menu();
+                    }
+                    if ui.button("Search Topic…").clicked() {
+                        self.help.get_or_insert_with(|| crate::helpwin::HelpState::new(true)).search();
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     ui.label(egui::RichText::new(crate::version::about()).monospace());
                     ui.separator();
                     if ui.button("Copy version info").clicked() {
@@ -1090,6 +1342,9 @@ impl eframe::App for App {
                 if ui.button("⟳").on_hover_text("Refresh outputs").clicked() {
                     self.refresh_outputs();
                 }
+                if ui.button("Ports…").on_hover_text("MIDI Devices: the output of every port, the MIDI input (Setup > MIDI Devices…)").clicked() {
+                    self.show_midi_setup = !self.show_midi_setup;
+                }
                 ui.separator();
                 if icons::editor_button(ui, None, icons::Vk::Transport, "Transport", self.show_transport, "Show / hide the Transport window (Alt+F7)").clicked() {
                     self.show_transport = !self.show_transport;
@@ -1141,6 +1396,9 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+        self.sw_window(ctx);
+        self.guitar_windows(ctx);
+        self.auto_arranger_window(ctx);
         if self.show_xg && !self.edit.is_empty() {
             let names: Vec<(u8, String)> = self.edit.iter().map(|t| (t.channel & 0x0F, t.name.clone())).collect();
             let mut changes = Vec::new();
@@ -1219,6 +1477,7 @@ impl eframe::App for App {
                     markers: &markers,
                     track_names: &names,
                     play_tick,
+                    follow: self.rec_set.view_chase && !self.monitoring,
                     clipboard: &self.clipboard,
                     monitor: &monitor,
                 };
@@ -1244,6 +1503,17 @@ impl eframe::App for App {
                 }
             }
             self.open_rolls = rolls;
+            // their edits go into the song's history; Ctrl+Z / Y there walks it
+            let mut req = None;
+            for (_, st) in &mut self.open_rolls {
+                for step in st.history_out.drain(..) {
+                    self.hist.push(step);
+                }
+                req = st.undo_req.take().or(req);
+            }
+            if let Some(undo) = req {
+                self.tv_undo_redo(undo);
+            }
             // the Piano Roll zoom a new one opens with
             if let Some(z) = self.open_rolls.iter().rev().find(|(_, st)| st.drum.is_none() && st.staff.is_none()).and_then(|(_, st)| st.zoom()) {
                 self.roll_zoom = Some(z);
@@ -1286,6 +1556,16 @@ impl eframe::App for App {
                 sub_window(ctx, ("list", *id), &title, [1100.0, 640.0], |ui| edited |= st.ui(ui, edit, &cx, &mut out))
             });
             self.open_lists = lists;
+            let mut req = None;
+            for (_, st) in &mut self.open_lists {
+                for step in st.history_out.drain(..) {
+                    self.hist.push(step);
+                }
+                req = st.undo_req.take().or(req);
+            }
+            if let Some(undo) = req {
+                self.tv_undo_redo(undo);
+            }
             {
                 let mut a = self.list_areas.borrow_mut();
                 let k = n0.min(a.len());
@@ -1316,6 +1596,8 @@ impl eframe::App for App {
         self.vh_window(ctx);
         self.markers_window(ctx);
         self.chord_dialog(ctx);
+        self.style_dialogs(ctx);
+        self.poll_wave_pick();
         self.block_dialog(ctx);
         self.demix_dialog(ctx);
         // XF Information Editor
@@ -1324,7 +1606,7 @@ impl eframe::App for App {
                 Some(true) => {
                     let info = d.info.clone();
                     self.xf_dlg = None;
-                    self.tv_snapshot();
+                    self.tv_snapshot("XF Information");
                     xgworks_core::xfinfo::write(&mut self.edit, &info);
                     self.song_edited();
                     self.status = "XF information written.".into();
@@ -1341,14 +1623,9 @@ impl eframe::App for App {
                 .filter_map(|&(ti, bi)| self.edit.get(ti)?.blocks.get(bi).map(|b| (ti, b.start, b.end.max(b.start + 1))))
                 .collect();
             let cx = jobwin::JobCtx { tm: &tm, ppqn: self.ppqn as u32, visible: &vis, selected, names: &self.list_names };
-            let (undo, redo) = (&mut self.tv_undo, &mut self.tv_redo);
-            let mut snap = |t: &[EditTrack]| {
-                undo.push(t.to_vec());
-                if undo.len() > 50 {
-                    undo.remove(0);
-                }
-                redo.clear();
-            };
+            let hist = &mut self.hist;
+            let job_name = self.jobs.open.map_or("Job", jobwin::undo_name);
+            let mut snap = |t: &[EditTrack]| hist.push(crate::history::Step::song(job_name, t));
             if let Some(msg) = jobwin::ui(ctx, &mut self.jobs, &cx, &mut self.edit, &mut snap) {
                 self.status = msg;
                 for ti in 0..self.edit.len() {
@@ -1549,8 +1826,6 @@ const TV_HEAD: Color32 = Color32::from_rgb(0x66, 0x00, 0x66);
 const TV_ROW: Color32 = Color32::from_rgb(0x82, 0x82, 0x82);
 const TV_LANE: Color32 = Color32::from_rgb(0x00, 0x40, 0x80);
 const TV_GRID: Color32 = Color32::from_rgb(0x20, 0x60, 0xA0);
-const TV_BLOCK: Color32 = Color32::from_rgb(0x66, 0x66, 0xFF);
-const TV_BLOCK_SEL: Color32 = Color32::from_rgb(0xFF, 0x00, 0x00);
 const TV_RULER_TXT: Color32 = Color32::from_rgb(0xFF, 0xCC, 0x66);
 const TV_MARKER: Color32 = Color32::from_rgb(0x00, 0xDD, 0xEE);
 const TV_PORT_SEL: Color32 = Color32::from_rgb(0, 200, 200);
@@ -1563,7 +1838,7 @@ const TV_COLS: [(&str, f32); 10] = [
     ("S", 24.0), ("M", 24.0), ("Trns/Vol", 60.0), ("Type", 52.0), ("Ins", 40.0),
 ];
 
-const CHORD_TYPES: [&str; 35] = [
+pub(crate) const CHORD_TYPES: [&str; 35] = [
     "", "6", "M7", "M7(#11)", "add9", "M7(9)", "6(9)", "aug", "m", "m6", "m7", "m7b5", "madd9", "m7(9)",
     "m7(11)", "mM7", "mM7(9)", "dim", "dim7", "7", "7sus4", "7b5", "7(9)", "7(#11)", "7(13)", "7(b9)",
     "7(b13)", "7(#9)", "M7aug", "7aug", "1+8", "1+5", "sus4", "1+2+5", "cc",
@@ -1693,6 +1968,27 @@ fn xf_root(b: u8) -> String {
 }
 
 /// XF chord meta (FF 7F 43 7B 01 cr ct bn bt) → "Am7/D".
+/// XGworks' note-transposition tables for style blocks, read from
+/// XGworks.exe the first time a song with style blocks plays.
+pub(crate) fn ensure_style_tables(tracks: &[EditTrack]) {
+    use xgworks_core::style;
+    if !style::has_tables() && tracks.iter().any(|t| !t.styles.is_empty()) {
+        if let Some(exe) = platform::read(&platform::xg4_exe()) {
+            style::set_tables(&exe);
+        }
+    }
+}
+
+/// The style block colour groups of Setup ▸ Style Block Color Setup.
+pub(crate) const STYLE_GROUPS: [&str; 6] = ["Intro", "Main", "Fill", "Ending", "Solo", "Break"];
+
+/// A section's colour group, as XGworks picks it (`FUN_0041fc47`): by the
+/// section name's first letter (Intro, Main, Fill, Ending, Solo), else Break.
+pub(crate) fn style_group(section: &str) -> usize {
+    let c = section.bytes().next();
+    STYLE_GROUPS.iter().position(|g| c == g.bytes().next()).unwrap_or(5)
+}
+
 fn xf_chord(data: &[u8]) -> Option<String> {
     if data.len() < 7 || data[0..3] != [0x43, 0x7B, 0x01] {
         return None;
@@ -1833,6 +2129,14 @@ impl App {
                 self.row_scroll = (self.row_scroll - scroll.y / self.row_h).max(0.0);
             }
         }
+        // Record / Play settings > Scroll: the playhead leaving the view turns the page
+        if self.rec_set.view_chase && self.playing && !self.monitoring {
+            let t = self.cur_tick() as f32;
+            let page = (tl.width() / self.px_per_tick).max(1.0);
+            if t < self.view_t0 || t >= self.view_t0 + page * 0.95 {
+                self.view_t0 = t;
+            }
+        }
         // remembered for the next song / start
         self.tv_bar_px = self.px_per_tick * 4.0 * self.ppqn.max(1) as f32;
         let (t0, ppt) = (self.view_t0, self.px_per_tick);
@@ -1963,6 +2267,10 @@ impl App {
                 free_x = r.right() + 4.0;
             }
         }
+        // style blocks (the song's own; drawn like track blocks, by section)
+        let style_lane = egui::Rect::from_min_max(egui::pos2(tl.left(), cl.top() + lane_h), egui::pos2(tl.right(), cl.top() + 2.0 * lane_h));
+        let s_hdr = egui::Rect::from_min_size(egui::pos2(full.left(), cl.top() + lane_h), egui::vec2(hdr_w, lane_h));
+        self.style_lane(ui, style_lane, s_hdr, outer, &x_of, &tick_of);
         self.tv_scroll_bars(ui, outer, full, tl, rows_area, rows_fit, total_rows);
         ui.allocate_rect(outer, egui::Sense::hover());
     }
@@ -2059,7 +2367,11 @@ impl App {
             p.rect_filled(cells[6].shrink(2.0), 0.0, Color32::from_rgb(200, 64, 56));
             p.text(cells[6].center(), egui::Align2::CENTER_CENTER, "M", font.clone(), Color32::WHITE);
         }
-        let trns = match t.transpose() { None => "Off".to_string(), Some(v) => v.to_string() };
+        let trns = if t.track_type() == 2 {
+            t.wav_vol().to_string() // a WAVE track shows its volume (Trns/Vol)
+        } else {
+            match t.transpose() { None => "Off".to_string(), Some(v) => v.to_string() }
+        };
         p.text(cells[7].center(), egui::Align2::CENTER_CENTER, trns, font.clone(), Color32::WHITE);
         let ty = match t.track_type() { 2 => "WAVE", _ => "MIDI" };
         p.text(cells[8].center(), egui::Align2::CENTER_CENTER, ty, font.clone(), Color32::WHITE);
@@ -2079,14 +2391,17 @@ impl App {
             }
             let r = egui::Rect::from_min_max(egui::pos2(x0, lane.top() + 4.0), egui::pos2(x1, lane.bottom() - 4.0));
             blk_rects.push((bi, r));
-            let base = if self.blk_sel.contains(&(ti, bi)) { TV_BLOCK_SEL } else { TV_BLOCK };
-            let col = if aud[ti] { base } else { base.linear_multiply(0.45) };
-            lp.rect_filled(r, 0.0, col);
-            lp.line_segment([r.left_top() + egui::vec2(0.0, 2.0), r.right_top() + egui::vec2(0.0, 2.0)], egui::Stroke::new(1.0_f32, Color32::WHITE.linear_multiply(0.6)));
-            lp.rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, Color32::from_gray(0x0C)));
-            lp.text(r.left_center() + egui::vec2(3.0, 0.0), egui::Align2::LEFT_CENTER,
-                if blk.name.is_empty() || x1 - x0 < 40.0 { "♪".to_string() } else { format!("♪ {}", blk.name) },
-                egui::FontId::monospace(11.0), Color32::WHITE);
+            // the original's block bitmaps, coloured by the track's channel (Block Color Setup)
+            let tint = if aud[ti] { Color32::WHITE } else { Color32::from_gray(115) };
+            let color = self.block_colors[(t.channel & 0x0F) as usize] as usize;
+            if t.track_type() == 2 {
+                icons::draw_wave_block(&lp, ui.ctx(), r, color, self.blk_sel.contains(&(ti, bi)), tint);
+            } else {
+                icons::draw_block(&lp, ui.ctx(), r, color, self.blk_sel.contains(&(ti, bi)), tint);
+            }
+            if !blk.name.is_empty() && x1 - x0 >= 40.0 {
+                lp.with_clip_rect(r).text(r.left_center() + egui::vec2(22.0, 0.0), egui::Align2::LEFT_CENTER, &blk.name, egui::FontId::monospace(11.0), Color32::WHITE);
+            }
         }
         if let Some((pt, tick)) = self.paste_line {
             if pt == ti {
@@ -2130,8 +2445,14 @@ impl App {
                     self.flags[ti].1 = !self.flags[ti].1;
                 } else if cells[6].contains(pos) {
                     self.flags[ti].0 = !self.flags[ti].0;
+                } else if cells[8].contains(pos) {
+                    self.toggle_track_type(ti);
                 } else if cells[7].contains(pos) {
-                    let cur = self.edit[ti].transpose().map_or("Off".to_string(), |v| v.to_string());
+                    let cur = if self.edit[ti].track_type() == 2 {
+                        self.edit[ti].wav_vol().to_string()
+                    } else {
+                        self.edit[ti].transpose().map_or("Off".to_string(), |v| v.to_string())
+                    };
                     self.trns_edit = Some((ti, cur));
                     self.sel_track = ti;
                 } else {
@@ -2204,7 +2525,15 @@ impl App {
                 self.xg.sync_from_song(&self.edit);
             }
         }
-        let k = clip::edit_keys(ctx);
+        let mut k = clip::edit_keys(ctx);
+        let menu_paste = std::mem::take(&mut self.pending_paste);
+        // the S lane's selection / paste line takes the edit keys first
+        let menu_paste = if self.style_keys(ctx, &k, menu_paste) {
+            k = clip::EditKeys { undo: k.undo, redo: k.redo, ..Default::default() };
+            false
+        } else {
+            menu_paste
+        };
         if k.all {
             let vis = self.visible_tracks();
             for &ti in &vis {
@@ -2219,7 +2548,7 @@ impl App {
             self.status = format!("{} block(s) copied.", self.blk_clip.len());
         }
         if (k.cut || k.del) && !self.blk_sel.is_empty() {
-            self.tv_snapshot();
+            self.tv_snapshot(if k.cut { "Cut Block" } else { "Delete Block" });
             let mut sel = std::mem::take(&mut self.blk_sel);
             sel.sort_by(|a, b| b.cmp(a)); // remove from the back so indices stay valid
             for (ti, bi) in sel {
@@ -2227,13 +2556,12 @@ impl App {
             }
             self.song_edited();
         }
-        let menu_paste = std::mem::take(&mut self.pending_paste);
         if (k.paste || menu_paste) && !self.blk_clip.is_empty() {
             let Some((pt, at)) = self.paste_line else {
                 self.status = "Click an empty place in the block area to set the paste line first.".into();
                 return;
             };
-            self.tv_snapshot();
+            self.tv_snapshot("Paste Block");
             // pasting into an empty pool row creates the tracks up to it
             // (channel as the pool row shows it: row 1 = ch 1 ...)
             let mut row = self.visible_tracks().len(); // a new track takes the next row
@@ -2266,22 +2594,115 @@ impl App {
         }
     }
 
-    /// Song-level undo / redo (Track View, markers, lyrics, mixer insert …).
+    /// Undo / redo one step of the song's history (Ctrl+Z / Ctrl+Y in any
+    /// window, the tool bar, the Edit menu).
     fn tv_undo_redo(&mut self, undo: bool) {
-        let (from, to) = if undo { (&mut self.tv_undo, &mut self.tv_redo) } else { (&mut self.tv_redo, &mut self.tv_undo) };
-        if let Some(prev) = from.pop() {
-            to.push(std::mem::replace(&mut self.edit, prev));
-            self.blk_sel.clear();
-            self.song_edited();
+        let name = if undo { self.hist.undo_name() } else { self.hist.redo_name() }.map(str::to_string);
+        let done = if undo { self.hist.undo(&mut self.edit) } else { self.hist.redo(&mut self.edit) };
+        if done {
+            self.after_history(1);
+            self.status = format!("{} {}.", if undo { "Undo:" } else { "Redo:" }, name.unwrap_or_default());
         }
     }
 
-    fn tv_snapshot(&mut self) {
-        self.tv_undo.push(self.edit.clone());
-        if self.tv_undo.len() > 50 {
-            self.tv_undo.remove(0);
+    /// The song changed by walking `n` steps of the history: selections in
+    /// every window may point elsewhere now.
+    fn after_history(&mut self, n: usize) {
+        if n == 0 {
+            return;
         }
-        self.tv_redo.clear();
+        self.blk_sel.clear();
+        self.chord_sel.clear();
+        self.style_sel.clear();
+        self.style_dlg = None;
+        for (_, st) in &mut self.open_rolls {
+            st.after_undo();
+        }
+        for (_, st) in &mut self.open_lists {
+            st.after_undo();
+        }
+        self.song_edited();
+    }
+
+    /// Edit ▸ History… (dialog 2096 "History", Menu.hlp): every edit since
+    /// the song was opened; above "---" the steps done, below the steps
+    /// undone. OK on a step done undoes it and all after it; OK on a step
+    /// undone redoes all up to it. Delete All empties the history.
+    fn history_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut sel) = self.hist_dlg else { return };
+        let (done, undone) = {
+            let (d, u) = self.hist.lines();
+            (d.iter().map(|s| s.to_string()).collect::<Vec<_>>(), u.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        let (mut ok, mut clear, mut close) = (false, false, false);
+        // 194 x 185 dialog units (MS Sans Serif 8: 1.5 x 1.625 px)
+        let open = fixed_window(ctx, "history", "History", [291.0, 300.0], |ui| {
+            crate::pluginwin::dialog(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(158.0, 268.0), egui::Sense::hover());
+                    ui.painter().rect(rect, 0.0, Color32::WHITE, egui::Stroke::new(1.0_f32, Color32::from_gray(0x80)));
+                    let mut list = ui.child_ui(rect.shrink(2.0), egui::Layout::top_down(egui::Align::Min), None);
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut list, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let mut row = |ui: &mut egui::Ui, text: &str, key: Option<(bool, usize)>| {
+                            let on = key.is_some() && sel == key;
+                            let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 16.0), egui::Sense::click());
+                            if on {
+                                ui.painter().rect_filled(r, 0.0, Color32::from_rgb(0, 0, 0x80));
+                            }
+                            let col = if on { Color32::WHITE } else { Color32::BLACK };
+                            ui.painter().text(r.left_center() + egui::vec2(2.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(13.0), col);
+                            if key.is_some() && resp.clicked() {
+                                sel = key;
+                            }
+                            if key.is_some() && resp.double_clicked() {
+                                ok = true;
+                            }
+                        };
+                        for (i, n) in done.iter().enumerate() {
+                            row(ui, n, Some((true, i)));
+                        }
+                        row(ui, "---", None);
+                        for (i, n) in undone.iter().enumerate() {
+                            row(ui, n, Some((false, i)));
+                        }
+                    });
+                    ui.add_space(22.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 10.0;
+                        let b = |t: &str| egui::Button::new(t).min_size(egui::vec2(75.0, 23.0));
+                        if ui.add_enabled(sel.is_some(), b("OK")).clicked() {
+                            ok = true;
+                        }
+                        if ui.add_enabled(!done.is_empty() || !undone.is_empty(), b("Delete All")).clicked() {
+                            clear = true;
+                        }
+                        if ui.add(b("Exit")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        });
+        if ok {
+            if let Some((d, i)) = sel {
+                let n = self.hist.go_to(d, i, &mut self.edit);
+                self.after_history(n);
+                self.status = format!("{} {n} step(s).", if d { "Undone" } else { "Redone" });
+            }
+            close = true;
+        }
+        if clear {
+            self.hist.clear();
+            sel = None;
+            self.status = "History deleted: nothing to undo or redo.".into();
+        }
+        self.hist_dlg = (open && !close).then_some(sel);
+    }
+
+    /// The whole song before an edit named `name` (XGworks' undo names).
+    fn tv_snapshot(&mut self, name: &str) {
+        self.hist.push(crate::history::Step::song(name, &self.edit));
     }
 
     /// Port column: a click shows the drop-down in the cell (a second click
@@ -2394,16 +2815,19 @@ impl App {
     /// by 1 (below -36 is Off). Enter or clicking elsewhere commits, Esc cancels.
     fn trns_editor(&mut self, ctx: &egui::Context, cell: egui::Rect, ti: usize) {
         let Some((_, mut text)) = self.trns_edit.take() else { return };
-        let step = |v: Option<i8>, d: i32| -> Option<i8> {
-            let n = v.map_or(-37, |x| x as i32) + d;
-            if n < -36 { None } else { Some(n.min(36) as i8) }
+        // a WAVE track's column is its Vol (WavVol 0–127), else Trns (Off, ±36)
+        let wave = self.edit[ti].track_type() == 2;
+        let (lo, hi) = if wave { (0, 127) } else { (-36, 36) };
+        let step = |v: Option<i32>, d: i32| -> Option<i32> {
+            let n = v.map_or(lo - 1, |x| x) + d;
+            if n < lo { if wave { Some(lo) } else { None } } else { Some(n.min(hi)) }
         };
-        let parse = |s: &str| -> Option<Option<i8>> {
+        let parse = |s: &str| -> Option<Option<i32>> {
             let s = s.trim();
-            if s.eq_ignore_ascii_case("off") { Some(None) } else { s.parse::<i32>().ok().map(|v| Some(v.clamp(-36, 36) as i8)) }
+            if s.eq_ignore_ascii_case("off") && !wave { Some(None) } else { s.parse::<i32>().ok().map(|v| Some(v.clamp(lo, hi))) }
         };
         let (mut done, mut cancel) = (false, false);
-        let cur0 = self.edit[ti].transpose();
+        let cur0 = if wave { Some(self.edit[ti].wav_vol() as i32) } else { self.edit[ti].transpose().map(|v| v as i32) };
         egui::Area::new(egui::Id::new(("trns_edit", ti))).fixed_pos(cell.min).order(egui::Order::Foreground).show(ctx, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             ui.horizontal(|ui| {
@@ -2445,8 +2869,13 @@ impl App {
         }
         if done {
             if let Some(v) = parse(&text) {
-                self.edit[ti].set_transpose(v);
-                self.status = format!("{}: transpose {}.", self.edit[ti].name, v.map_or("Off".into(), |x| x.to_string()));
+                if wave {
+                    self.edit[ti].set_wav_vol(v.unwrap_or(0) as u8);
+                    self.status = format!("{}: WAVE volume {}.", self.edit[ti].name, v.unwrap_or(0));
+                } else {
+                    self.edit[ti].set_transpose(v.map(|x| x as i8));
+                    self.status = format!("{}: transpose {}.", self.edit[ti].name, v.map_or("Off".into(), |x| x.to_string()));
+                }
             }
             return;
         }
@@ -2571,6 +3000,19 @@ impl App {
         Some(self.edit.iter().position(|t| t.conductor).unwrap_or(0))
     }
 
+    /// Edit ▸ Initialize Master Track (Menu.hlp): the master track's data
+    /// goes except the tempo and time signature at its start (undo-able).
+    fn initialize_master(&mut self) {
+        let Some(m) = self.master_track() else { return };
+        self.tv_snapshot("Initialize Master Track");
+        let n = xgworks_core::jobs::initialize_master(&mut self.edit[m]);
+        for (_, st) in &mut self.open_lists {
+            st.after_undo();
+        }
+        self.song_edited();
+        self.status = format!("Master track initialized: {n} event(s) deleted.");
+    }
+
     /// Master Track window (Window ▸ Master Track, F8 like the original).
     fn open_master(&mut self) {
         let Some(m) = self.master_track() else { return };
@@ -2608,7 +3050,7 @@ impl App {
         for a in acts {
             match a {
                 markerwin::MarkerAction::Edit(f) => {
-                    self.tv_snapshot();
+                    self.tv_snapshot("Change marker");
                     f(&mut self.edit);
                     self.song_edited();
                 }
@@ -2636,7 +3078,7 @@ impl App {
         for a in acts {
             match a {
                 chordwin::ChordAction::Edit(f) => {
-                    self.tv_snapshot();
+                    self.tv_snapshot("Change chord event");
                     f(&mut self.edit);
                     self.extend_blocks(master);
                     self.song_edited();
@@ -2666,7 +3108,7 @@ impl App {
         for a in acts {
             match a {
                 lyricwin::LyricAction::Edit(f) => {
-                    self.tv_snapshot();
+                    self.tv_snapshot("Change lyrics");
                     f(&mut self.edit);
                     let ti = st.track;
                     self.extend_blocks(ti);
@@ -2933,7 +3375,7 @@ impl App {
                 match a {
                     pluginwin::ImportAction::Insert(o, src, ppqn) => {
                         self.stop();
-                        self.tv_snapshot();
+                        self.tv_snapshot("Import");
                         if self.edit.is_empty() {
                             self.ppqn = ppqn;
                         }
@@ -3192,7 +3634,7 @@ impl App {
                 Some(TvDrag::Resize { ti, bi, cur }) => {
                     let e = self.resize_end(ti, bi, cur);
                     if self.edit[ti].blocks[bi].end != e {
-                        self.tv_snapshot();
+                        self.tv_snapshot("Change Block length");
                         self.edit[ti].blocks[bi].end = e;
                         self.song_edited();
                     }
@@ -3229,7 +3671,7 @@ impl App {
             self.sel_track = ti;
             match self.tv_tool {
                 TvTool::Eraser => {
-                    self.tv_snapshot();
+                    self.tv_snapshot("Delete Block");
                     ClipBlock::remove(&mut self.edit[ti], bi);
                     self.blocks_changed(ti);
                     self.song_edited();
@@ -3240,7 +3682,7 @@ impl App {
                     let b = self.edit[ti].blocks[bi].clone();
                     let at = ((g.tick_at(pos.x) + bar / 2) / bar) * bar;
                     if at > b.start && at < b.end {
-                        self.tv_snapshot();
+                        self.tv_snapshot("Divide Block");
                         self.edit[ti].blocks[bi].end = at;
                         self.edit[ti].blocks.insert(bi + 1, xgworks_core::EditBlock { name: b.name.clone(), start: at, end: b.end, raw: Vec::new() });
                         self.blocks_changed(ti);
@@ -3279,7 +3721,7 @@ impl App {
     /// Pencil on empty bars of `row`: a new empty block [s, e) (a pool row
     /// gets its track created, as a paste there does).
     fn create_block(&mut self, vis: &[usize], row: usize, s: u32, e: u32) {
-        self.tv_snapshot();
+        self.tv_snapshot("New Block");
         let ti = match vis.get(row) {
             Some(&ti) => ti,
             None => {
@@ -3311,7 +3753,7 @@ impl App {
         if set.len() < 2 {
             return;
         }
-        self.tv_snapshot();
+        self.tv_snapshot("Connect Blocks");
         let t = &mut self.edit[ti];
         let first = set[0];
         let end = set.iter().map(|&k| t.blocks[k].end.max(t.blocks[k].start)).max().unwrap_or(0);
@@ -3339,6 +3781,18 @@ impl App {
                     }
                 }
                 ui.separator();
+                {
+                    // WAVE tracks: a WAV file at the bar under the click
+                    let on = vis.get(g.row_at(at.y)).copied();
+                    if ui.add_enabled(on.is_some(), egui::Button::new("Insert Wave File…").frame(false)).clicked() {
+                        if let Some(ti) = on {
+                            let tick = self.time_map().from_mbc(self.time_map().to_mbc(g.tick_at(at.x)).0, 1, 0);
+                            self.wave_pick_at = Some((ti, tick));
+                            platform::pick_files(&self.wave_pick, ctx, "Wave File (*.WAV)", &["wav", "WAV"]);
+                        }
+                        close = true;
+                    }
+                }
                 if ui.add_enabled(!self.blk_clip.is_empty(), egui::Button::new("Paste").frame(false)).clicked() {
                     // paste at the bar under the click, on that row's track
                     let bar = self.ppqn as u32 * 4;
@@ -3446,7 +3900,7 @@ impl App {
     /// Move the track shown in row `from` to row `to`; everything that refers
     /// to tracks by index follows.
     fn move_track(&mut self, vis: &[usize], from: usize, to: usize) {
-        self.tv_snapshot();
+        self.tv_snapshot("Move track");
         let mut order: Vec<usize> = vis.to_vec();
         let t = order.remove(from);
         order.insert(to, t);

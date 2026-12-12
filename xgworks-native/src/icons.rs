@@ -426,3 +426,145 @@ pub fn editor_button(ui: &mut egui::Ui, icon: Option<(u32, usize)>, vk: Vk, labe
     p.galley(tp + vec2(0.6, 0.0), galley, Color32::BLACK);
     resp
 }
+
+/// Track View block colours (Setup ▸ Block Color Setup: 8 colours, one per
+/// MIDI channel): the middle colour of XGworks' block bitmaps 2111–2118 —
+/// blue, purple, green, grey, teal, ochre, dark blue, brick.
+pub const BLOCK_COLORS: [Color32; 8] = [
+    Color32::from_rgb(51, 51, 255),
+    Color32::from_rgb(128, 0, 128),
+    Color32::from_rgb(0, 102, 0),
+    Color32::from_rgb(95, 95, 95),
+    Color32::from_rgb(0, 128, 128),
+    Color32::from_rgb(153, 102, 0),
+    Color32::from_rgb(51, 51, 153),
+    Color32::from_rgb(153, 51, 0),
+];
+/// A selected block (bitmap 2121).
+pub const BLOCK_SELECTED: Color32 = Color32::from_rgb(204, 0, 0);
+/// Block bitmaps: 2111 + colour, 2121 selected (80 × 11: a 21-pixel left end
+/// with the note icon, a plain middle, a 17-pixel right end).
+const BLOCK_BMPS: [u32; 9] = [2111, 2112, 2113, 2114, 2115, 2116, 2117, 2118, 2121];
+
+fn block_tex(ctx: &egui::Context, id: u32) -> Option<egui::TextureHandle> {
+    static CACHE: OnceLock<Mutex<Option<HashMap<u32, egui::TextureHandle>>>> = OnceLock::new();
+    let mut g = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    let map = g.get_or_insert_with(|| {
+        let mut m = HashMap::new();
+        if let Some(exe) = crate::platform::read(&crate::platform::xg4_exe()) {
+            for (k, b) in crate::peres::load_bitmaps(&exe, |i| BLOCK_BMPS.contains(&i) || (2150..=2157).contains(&i) || i == 2122 || STYLE_BMPS.contains(&i) || (2171..=2173).contains(&i)) {
+                let img = egui::ColorImage::from_rgba_unmultiplied([b.w, b.h], &b.rgba);
+                m.insert(k, ctx.load_texture(format!("block{k}"), img, egui::TextureOptions::NEAREST));
+            }
+        }
+        m
+    });
+    map.get(&id).cloned()
+}
+
+/// Style block bitmaps (70 × 22) for colours 0–7, XGworks.exe's table at
+/// 0x76aee8 (blue, purple, green, grey, teal, ochre, dark blue, brick); the
+/// selected one is 2171, the part marks 2172 (all parts on) / 2173 (a part
+/// muted).
+pub(crate) const STYLE_BMPS: [u32; 8] = [2168, 2162, 2166, 2170, 2167, 2165, 2169, 2164];
+
+/// A style block as XGworks draws it (`FUN_004b466f`): its bitmap 22 pixels
+/// high — the left 37 pixels, the middle stretched, a 3-pixel right end —
+/// (a block narrower than 70 pixels squeezes the whole bitmap); at x+11 the
+/// speaker mark (crossed when a part of the block is muted); at x+23 the "T"
+/// box when the block plays at the style's tempo; the section name at x+36.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_style_block(p: &egui::Painter, ctx: &egui::Context, lane: Rect, x0: f32, x1: f32, color: usize, selected: bool, tempo: bool, muted: bool, label: &str) {
+    let h = 22.0_f32.min(lane.height() - 2.0);
+    let top = lane.top() + ((lane.height() - h) / 2.0).round();
+    let r = Rect::from_min_max(pos2(x0, top), pos2(x1.max(x0 + 2.0), top + h));
+    let p = p.with_clip_rect(p.clip_rect().intersect(r));
+    let id = if selected { 2171 } else { STYLE_BMPS[color & 7] };
+    match block_tex(ctx, id) {
+        Some(tex) => {
+            let [w, _] = tex.size();
+            let w = w as f32;
+            let part = |x0: f32, x1: f32, u0: f32, u1: f32| {
+                if x1 > x0 {
+                    let dst = Rect::from_min_max(pos2(x0, r.top()), pos2(x1, r.bottom()));
+                    p.image(tex.id(), dst, Rect::from_min_max(pos2(u0 / w, 0.0), pos2(u1 / w, 1.0)), Color32::WHITE);
+                }
+            };
+            if r.width() < w {
+                part(r.left(), r.right(), 0.0, w);
+            } else {
+                part(r.left(), r.left() + 37.0, 0.0, 37.0);
+                part(r.left() + 37.0, r.right() - 3.0, 37.0, 42.0);
+                part(r.right() - 3.0, r.right(), w - 3.0, w);
+            }
+        }
+        None => {
+            let base = if selected { BLOCK_SELECTED } else { BLOCK_COLORS[color & 7] };
+            p.rect_filled(r, 0.0, base);
+            p.rect_stroke(r, 0.0, Stroke::new(1.0_f32, Color32::from_gray(0x0C)));
+        }
+    }
+    let (x, y) = (r.left(), r.top());
+    // the part mark: a speaker, quiet when a part is muted
+    if r.width() > 11.0 {
+        let m = Rect::from_min_size(pos2(x + 11.0, y + 5.0), egui::vec2(12.0, 12.0));
+        match block_tex(ctx, if muted { 2173 } else { 2172 }) {
+            Some(tex) => {
+                p.image(tex.id(), m, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            None => {
+                p.rect_filled(m, 0.0, Color32::BLACK);
+                p.text(m.center(), egui::Align2::CENTER_CENTER, if muted { "x" } else { "♪" }, egui::FontId::proportional(9.0), Color32::WHITE);
+            }
+        }
+    }
+    // the style tempo mark: a black box with a white "T"
+    if tempo && r.width() > 23.0 {
+        let b = Rect::from_min_max(pos2(x + 23.0, y + 5.0), pos2(x + 35.0, y + 17.0));
+        p.rect_filled(b, 0.0, Color32::BLACK);
+        p.rect_stroke(b.shrink(0.5), 0.0, Stroke::new(1.0_f32, Color32::WHITE));
+        let s = Stroke::new(1.0_f32, Color32::WHITE);
+        p.line_segment([pos2(x + 26.0, y + 9.5), pos2(x + 32.0, y + 9.5)], s);
+        p.line_segment([pos2(x + 28.5, y + 9.0), pos2(x + 28.5, y + 14.0)], s);
+    }
+    let col = if selected { Color32::WHITE } else { Color32::BLACK };
+    p.text(pos2(x + 36.0, r.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(11.0), col);
+}
+
+/// A Track View block in `r`: XGworks' bitmap of `color` (0–7) or the
+/// selected one, its ends kept, its middle stretched; `tint` dims it (a
+/// muted track). Without XGworks.exe a drawn bar of the same colour.
+pub fn draw_block(p: &egui::Painter, ctx: &egui::Context, r: Rect, color: usize, selected: bool, tint: Color32) {
+    draw_block_bmp(p, ctx, r, color, selected, tint, if selected { 2121 } else { 2111 + (color as u32 & 7) });
+}
+
+/// A WAVE track's block: the same bitmaps with a wave instead of the note
+/// (XGworks.exe 2150–2157 by colour, 2122 selected).
+pub fn draw_wave_block(p: &egui::Painter, ctx: &egui::Context, r: Rect, color: usize, selected: bool, tint: Color32) {
+    draw_block_bmp(p, ctx, r, color, selected, tint, if selected { 2122 } else { 2150 + (color as u32 & 7) });
+}
+
+fn draw_block_bmp(p: &egui::Painter, ctx: &egui::Context, r: Rect, color: usize, selected: bool, tint: Color32, id: u32) {
+    let Some(tex) = block_tex(ctx, id) else {
+        let base = if selected { BLOCK_SELECTED } else { BLOCK_COLORS[color & 7] };
+        p.rect_filled(r, 0.0, base.linear_multiply(tint.r() as f32 / 255.0));
+        p.hline(r.x_range(), r.top() + 2.0, Stroke::new(1.0_f32, Color32::WHITE.linear_multiply(0.6)));
+        p.rect_stroke(r, 0.0, Stroke::new(1.0_f32, Color32::from_gray(0x0C)));
+        return;
+    };
+    let [w, _] = tex.size();
+    let w = w as f32;
+    let (left, right) = (21.0_f32, 17.0_f32);
+    let p = p.with_clip_rect(p.clip_rect().intersect(r));
+    let part = |x0: f32, x1: f32, u0: f32, u1: f32| {
+        if x1 > x0 {
+            let dst = Rect::from_min_max(pos2(x0, r.top()), pos2(x1, r.bottom()));
+            p.image(tex.id(), dst, Rect::from_min_max(pos2(u0 / w, 0.0), pos2(u1 / w, 1.0)), tint);
+        }
+    };
+    let lx = (r.left() + left).min(r.right());
+    let rx = (r.right() - right).max(lx);
+    part(lx, rx, 30.0, 31.0);
+    part(rx, r.right(), w - right, w);
+    part(r.left(), lx, 0.0, left);
+}

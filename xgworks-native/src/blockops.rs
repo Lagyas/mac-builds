@@ -48,23 +48,18 @@ impl App {
             self.block_dlg = Some(BlockDlg::Create { track: num, start: self.mbc(s / bar * bar), end: self.mbc(s / bar * bar + bar * 4) });
             ui.close_menu();
         }
-        if ui.add_enabled(has, egui::Button::new("Block Repeat…")).clicked() {
+        if ui.add_enabled(has, egui::Button::new("Repeat Block…")).clicked() {
             let (s, e) = if self.loc_r > self.loc_l { (self.loc_l, self.loc_r) } else { (0, bar * 4) };
             self.block_dlg = Some(BlockDlg::Repeat { from: self.mbc(s), to: self.mbc(e), at: self.mbc(e), count: 1 });
             ui.close_menu();
         }
-        if ui.add_enabled(sel, egui::Button::new("Block Move…")).clicked() {
+        if ui.add_enabled(sel, egui::Button::new("Move Block…")).clicked() {
             let first = self.blk_sel.iter().map(|&(ti, bi)| self.edit[ti].blocks[bi].start).min().unwrap_or(0);
             self.block_dlg = Some(BlockDlg::Move { absolute: true, pos: self.mbc(first), amount: 0 });
             ui.close_menu();
         }
         if ui.add_enabled(sel, egui::Button::new("Create Link Block")).on_hover_text("A copy of each selected block right after it").clicked() {
             self.link_blocks();
-            ui.close_menu();
-        }
-        if ui.add_enabled(has, egui::Button::new("Chord Repeat…")).clicked() {
-            let (s, e) = if self.loc_r > self.loc_l { (self.loc_l, self.loc_r) } else { (0, bar * 4) };
-            self.block_dlg = Some(BlockDlg::ChordRepeat { from: self.mbc(s), to: self.mbc(e), at: self.mbc(e), count: 1 });
             ui.close_menu();
         }
         if ui.add_enabled(self.blk_sel.len() == 1, egui::Button::new("Rename Block…")).clicked() {
@@ -74,8 +69,103 @@ impl App {
         }
     }
 
+    /// Setup ▸ Block Color Setup… (dialog "Block Color Setup", Menu.hlp): the
+    /// Track View's block colour for each MIDI channel, one of 8.
+    pub(super) fn block_color_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut cols) = self.block_color_dlg else { return };
+        let mut act = 0; // 1 OK, 2 Cancel
+        // 228 x 169 dialog units
+        let open = super::fixed_window(ctx, "block_colors", "Block Color Setup", [342.0, 275.0], |ui| {
+            crate::pluginwin::dialog(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    for half in 0..2 {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 7.0;
+                            for ch in half * 8..half * 8 + 8 {
+                                ui.horizontal(|ui| {
+                                    ui.add_sized([34.0, 20.0], egui::Label::new(format!("Ch{}:", ch + 1)));
+                                    color_combo(ui, ch, &mut cols[ch]);
+                                });
+                            }
+                        });
+                        ui.add_space(10.0);
+                    }
+                    ui.vertical(|ui| {
+                        let b = |t: &str| egui::Button::new(t).min_size(egui::vec2(75.0, 23.0));
+                        if ui.add(b("OK")).clicked() {
+                            act = 1;
+                        }
+                        if ui.add(b("Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            act = 2;
+                        }
+                    });
+                });
+            });
+        });
+        match act {
+            1 => {
+                self.block_colors = cols;
+                self.block_color_dlg = None;
+            }
+            2 => self.block_color_dlg = None,
+            _ => self.block_color_dlg = open.then_some(cols),
+        }
+    }
+
+    /// Setup ▸ Style Block Color Setup… (dialog "Style Block Color Setup",
+    /// 174 × 155 dialog units, Menu.hlp): the style blocks' colour for each
+    /// section group, one of the 8 block colours.
+    pub(super) fn style_color_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut cols) = self.style_color_dlg else { return };
+        let mut act = 0; // 1 OK, 2 Cancel
+        let open = super::fixed_window(ctx, "style_colors", "Style Block Color Setup", [261.0, 252.0], |ui| {
+            crate::pluginwin::dialog(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 17.0;
+                        for (k, g) in super::STYLE_GROUPS.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([50.0, 20.0], egui::Label::new(*g));
+                                color_combo(ui, 100 + k, &mut cols[k]);
+                            });
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        let b = |t: &str| egui::Button::new(t).min_size(egui::vec2(75.0, 23.0));
+                        if ui.add(b("OK")).clicked() {
+                            act = 1;
+                        }
+                        ui.add_space(6.0);
+                        if ui.add(b("Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            act = 2;
+                        }
+                    });
+                });
+            });
+        });
+        match act {
+            1 => {
+                self.style_colors = cols;
+                self.style_color_dlg = None;
+            }
+            2 => self.style_color_dlg = None,
+            _ => self.style_color_dlg = open.then_some(cols),
+        }
+    }
+
+    /// Edit ▸ Repeat Chord… (after Insert Chord, as in the original).
+    pub(super) fn repeat_chord_item(&mut self, ui: &mut egui::Ui) {
+        let bar = self.time_map().bar_len(0);
+        if ui.add_enabled(!self.edit.is_empty(), egui::Button::new("Repeat Chord…")).clicked() {
+            let (s, e) = if self.loc_r > self.loc_l { (self.loc_l, self.loc_r) } else { (0, bar * 4) };
+            self.block_dlg = Some(BlockDlg::ChordRepeat { from: self.mbc(s), to: self.mbc(e), at: self.mbc(e), count: 1 });
+            ui.close_menu();
+        }
+    }
+
     fn link_blocks(&mut self) {
-        self.tv_snapshot();
+        self.tv_snapshot("Create Link Block");
         let mut sel = self.blk_sel.clone();
         sel.sort_by(|a, b| b.cmp(a));
         let mut n = 0;
@@ -96,10 +186,11 @@ impl App {
         let Some(mut d) = self.block_dlg.take() else { return };
         let title = match d {
             BlockDlg::Create { .. } => "Create Block",
-            BlockDlg::Repeat { .. } => "Block Repeat",
-            BlockDlg::Move { .. } => "Block Move",
+            // the original's captions (dialogs "Create Block", "Repeat", "Move Block")
+            BlockDlg::Repeat { .. } => "Repeat",
+            BlockDlg::Move { .. } => "Move Block",
             BlockDlg::Rename { .. } => "Rename Block",
-            BlockDlg::ChordRepeat { .. } => "Chord Repeat",
+            BlockDlg::ChordRepeat { .. } => "Repeat",
         };
         let mut act = 0; // 1 ok, 2 apply (keep open), 3 cancel
         let ntracks = self.visible_tracks().len() as u32 + 30;
@@ -181,7 +272,7 @@ impl App {
                     self.status = "The end must be after the start.".into();
                     return;
                 }
-                self.tv_snapshot();
+                self.tv_snapshot("New Block");
                 let vis = self.visible_tracks();
                 let ti = match vis.get(*track as usize - 1) {
                     Some(&ti) => ti,
@@ -205,7 +296,7 @@ impl App {
                     self.status = "Copy to must be after Copy from.".into();
                     return;
                 }
-                self.tv_snapshot();
+                self.tv_snapshot("Repeat Block");
                 let mut n = 0;
                 for ti in self.visible_tracks() {
                     self.materialize_blocks(ti);
@@ -236,7 +327,7 @@ impl App {
                 if delta == 0 {
                     return;
                 }
-                self.tv_snapshot();
+                self.tv_snapshot("Move Block");
                 let mut sel = std::mem::take(&mut self.blk_sel);
                 sel.sort_by(|a, b| b.cmp(a));
                 // each block relative to its own start, pasted at start + delta
@@ -278,7 +369,7 @@ impl App {
                     self.status = "No chords in that range.".into();
                     return;
                 }
-                self.tv_snapshot();
+                self.tv_snapshot("Repeat Chord");
                 for k in 0..*count {
                     for (rel, d) in &chords {
                         self.edit[m].others.push(xgworks_core::Event::Meta { t: a + k * (e - s) + rel, mtype: 0x7F, data: d.clone() });
@@ -289,7 +380,7 @@ impl App {
             }
             BlockDlg::Rename { ti, bi, name } => {
                 if self.edit.get(*ti).is_some_and(|t| *bi < t.blocks.len()) {
-                    self.tv_snapshot();
+                    self.tv_snapshot("Rename block");
                     self.edit[*ti].blocks[*bi].name = name.clone();
                 }
                 self.song_edited();
@@ -335,4 +426,28 @@ mod tests {
         app.run_block_dlg(&BlockDlg::Rename { ti: ti2, bi: bi2, name: "Bass A".into() });
         assert_eq!(app.edit[ti2].blocks[bi2].name, "Bass A");
     }
+}
+
+/// A drop-down of the 8 block colours, each shown as a swatch (the
+/// original's owner-drawn combo boxes).
+fn color_combo(ui: &mut egui::Ui, ch: usize, c: &mut u8) {
+    let swatch = |ui: &egui::Ui, r: egui::Rect, k: u8| {
+        ui.painter().rect_filled(r.shrink2(egui::vec2(4.0, 3.0)), 0.0, crate::icons::BLOCK_COLORS[k as usize & 7]);
+        ui.painter().rect_stroke(r.shrink2(egui::vec2(4.0, 3.0)), 0.0, egui::Stroke::new(1.0_f32, egui::Color32::BLACK));
+    };
+    let resp = egui::ComboBox::from_id_source(("block_color", ch)).width(60.0).selected_text("").show_ui(ui, |ui| {
+        for k in 0..8u8 {
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(60.0, 18.0), egui::Sense::click());
+            if *c == k {
+                ui.painter().rect_filled(r, 0.0, egui::Color32::from_rgb(0, 0, 0x80));
+            }
+            swatch(ui, r, k);
+            if resp.clicked() {
+                *c = k;
+                ui.close_menu();
+            }
+        }
+    });
+    let r = resp.response.rect;
+    swatch(ui, egui::Rect::from_min_max(r.min, egui::pos2(r.right() - 18.0, r.bottom())), *c);
 }

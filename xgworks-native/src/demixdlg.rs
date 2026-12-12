@@ -117,7 +117,7 @@ impl App {
             self.status = if d.by_note { "No notes on those channels.".into() } else { "The tracks are already one channel each.".into() };
             return;
         }
-        self.tv_snapshot();
+        self.tv_snapshot("Demix");
         // old index -> first new track made from it; flags follow their track
         let mut first = vec![0usize; self.edit.len()];
         for (n, &o) in r.origin.iter().enumerate().rev() {

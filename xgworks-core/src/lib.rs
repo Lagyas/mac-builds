@@ -14,7 +14,11 @@
 //!   S4WT      : track record = 0x20 header, name, a primary 32-byte placement,
 //!               then [part-name][32-byte placement]*. A placement carries a
 //!               start tick (BE32) and the S4WB block index (BE32).
-//!   S4ST      : trailer.
+//!   SCRS / SCRA / SCRD : score data (count + items), after S4ST; empty
+//!               = a count of 0. Kept as loaded on save.
+//!   S4ST      : the Style track (style parts' ports / channels …), 138 bytes;
+//!               see `default_s4st`. Kept as loaded on save.
+//!   S4WT row 0 is always XGworks' master track (tempo, markers, title …).
 
 use std::collections::{HashMap, VecDeque};
 
@@ -33,6 +37,11 @@ pub mod gtrtab;
 pub mod listev;
 mod listnames_data;
 pub mod xgunits;
+pub mod style;
+pub mod wave;
+pub mod swmix;
+pub mod artic;
+pub mod autoarr;
 mod xgunits_data;
 
 pub const TRACK_POOL: usize = 101; // fixed S4WT pool the XGworks loader expects
@@ -48,6 +57,10 @@ pub enum Event {
     Chan { t: u32, data: Vec<u8> },
     Meta { t: u32, mtype: u8, data: Vec<u8> },
     Sysex { t: u32, status: u8, data: Vec<u8> },
+    /// XGworks' own block events (`CSmf::LoadS4wEvnt`), kept as stored:
+    /// status 0x1n / 0x2n (4 bytes), 0x3n (3), 0x4n WAVE (gate BE32 +
+    /// file name), 0x5n MCI (file + command), 0x6n Syng. Never sent as MIDI.
+    Xg { t: u32, status: u8, data: Vec<u8> },
 }
 
 impl Event {
@@ -56,7 +69,8 @@ impl Event {
             Event::Note { t, .. }
             | Event::Chan { t, .. }
             | Event::Meta { t, .. }
-            | Event::Sysex { t, .. } => *t,
+            | Event::Sysex { t, .. }
+            | Event::Xg { t, .. } => *t,
         }
     }
     pub fn shifted(&self, off: u32) -> Event {
@@ -65,7 +79,8 @@ impl Event {
             Event::Note { t, .. }
             | Event::Chan { t, .. }
             | Event::Meta { t, .. }
-            | Event::Sysex { t, .. } => *t = t.wrapping_add(off),
+            | Event::Sysex { t, .. }
+            | Event::Xg { t, .. } => *t = t.wrapping_add(off),
         }
         e
     }
@@ -74,7 +89,7 @@ impl Event {
 // ---------------------------------------------------------------------------
 // low-level helpers
 // ---------------------------------------------------------------------------
-fn read_varlen(buf: &[u8], i: &mut usize) -> u32 {
+pub(crate) fn read_varlen(buf: &[u8], i: &mut usize) -> u32 {
     let mut v = 0u32;
     while *i < buf.len() {
         let b = buf[*i];
@@ -97,7 +112,7 @@ fn write_varlen(mut v: u32) -> Vec<u8> {
     out
 }
 
-fn be_u32(buf: &[u8], i: usize) -> u32 {
+pub(crate) fn be_u32(buf: &[u8], i: usize) -> u32 {
     u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]])
 }
 
@@ -231,6 +246,36 @@ pub fn parse_s4wb(buf: &[u8]) -> Vec<Event> {
             let end = (i + len).min(n);
             ev.push(Event::Sysex { t, status, data: buf[i..end].to_vec() });
             i += len;
+        } else if (0x10..0x70).contains(&status) {
+            // XGworks' own events (no running status in S4WB)
+            let s0 = i + 1;
+            let mut j = s0;
+            let len_at = |j: &mut usize| read_varlen(buf, j) as usize;
+            match status & 0xF0 {
+                0x10 | 0x20 => j += 4,
+                0x30 => j += 3,
+                0x40 => {
+                    j += 4;
+                    let l = len_at(&mut j);
+                    j += l;
+                }
+                0x50 => {
+                    let l = len_at(&mut j);
+                    j += l;
+                    let l = len_at(&mut j);
+                    j += l;
+                }
+                _ => {
+                    j += 6;
+                    let l = len_at(&mut j);
+                    j += l;
+                }
+            }
+            if j > n {
+                break;
+            }
+            ev.push(Event::Xg { t, status, data: buf[s0..j].to_vec() });
+            i = j;
         } else {
             let st = if status & 0x80 != 0 {
                 running = Some(status);
@@ -301,6 +346,10 @@ pub fn encode_s4wb(events: &[Event]) -> Vec<u8> {
                 out.extend(write_varlen(data.len() as u32));
                 out.extend_from_slice(data);
             }
+            Event::Xg { status, data, .. } => {
+                out.push(*status);
+                out.extend_from_slice(data);
+            }
         }
     }
     out
@@ -324,6 +373,7 @@ pub fn block_to_mtrk(events: &[Event]) -> Vec<u8> {
                 v.extend_from_slice(data);
                 items.push((*t, 0, v));
             }
+            Event::Xg { .. } => {} // XGworks' own events (WAVE, MCI …) are not MIDI
             Event::Sysex { t, status, data } => {
                 let mut v = vec![*status];
                 v.extend(write_varlen(data.len() as u32));
@@ -381,6 +431,41 @@ pub fn parse_s4wt(pay: &[u8]) -> Option<(String, Vec<Placement>)> {
         i = j + 32;
     }
     Some((name, pls))
+}
+
+/// An unused S4WT pool row as XGworks writes it: the default `CTrk` = Type 0,
+/// Ch = (row − 1) mod 16 (row 0 is the conductor), TransEnable on except on
+/// channel 10, WavVol 127, empty name. (Checked against songs saved by
+/// XGworks 4.0: rows 18.. show channels 2, 3, … and Trns "0", channel 10
+/// "Off"; a song it imports gets WavVol 127, a song it loads keeps its rows.)
+fn empty_s4wt(row: usize) -> Vec<u8> {
+    let mut rec = vec![0u8; 33];
+    let ch = ((row + 15) % 16) as u8;
+    rec[2] = ch;
+    rec[6] = (ch != 9) as u8;
+    rec[12] = 127;
+    rec
+}
+
+/// Default payload of the `S4ST` chunk = XGworks' Style track
+/// (`CSmf::SaveStyleTrk` 0x459ee1, defaults `CEditor::InitStyleTrkInfo`
+/// 0x48e4bc): `00 00` + style-block count BE32, then per style part 0..15:
+/// port[16] (0 = port 1), channel[16] (0..15), one byte, [16] = 0,
+/// [16] = 1, [16] = 0, [16] = 0; then `01 00`, 32 reserved zero bytes and
+/// a var-len string (empty) — 138 bytes.
+pub fn default_s4st() -> Vec<u8> {
+    let mut p = vec![0u8; 6];
+    p.extend([0u8; 16]); // port per part
+    p.extend(0u8..16); // channel per part
+    p.push(0);
+    p.extend([0u8; 16]);
+    p.extend([1u8; 16]);
+    p.extend([0u8; 16]);
+    p.extend([0u8; 16]);
+    p.extend([1u8, 0]);
+    p.extend([0u8; 32]);
+    p.push(0); // empty string
+    p
 }
 
 fn build_s4wt(name: &str, channel: u8, block_index: u32, end_tick: u32, used: bool) -> Vec<u8> {
@@ -604,7 +689,7 @@ pub fn import_mid(data: &[u8]) -> Vec<u8> {
         s4wt.push(build_s4wt(&nm, channel, k as u32, end, true));
     }
     while s4wt.len() < TRACK_POOL {
-        s4wt.push(build_s4wt("", 0, 0, 0, false));
+        s4wt.push(empty_s4wt(s4wt.len()));
     }
 
     let mut out = Vec::new();
@@ -615,7 +700,10 @@ pub fn import_mid(data: &[u8]) -> Vec<u8> {
     for s in &s4wt {
         push_chunk(&mut out, b"S4WT", s);
     }
-    push_chunk(&mut out, b"S4ST", &vec![0u8; 138]); // trailer (ignored on re-import)
+    push_chunk(&mut out, b"S4ST", &default_s4st());
+    for tag in SCORE_CHUNKS {
+        push_chunk(&mut out, tag, &[0, 0, 0, 0]);
+    }
     out
 }
 
@@ -685,6 +773,7 @@ pub fn playback_plan(data: &[u8]) -> Vec<(f64, Vec<u8>)> {
                 msgs.push((t.wrapping_add(*gate), vec![st, *note, 0]));
             }
             Event::Chan { t, data } => msgs.push((*t, data.clone())),
+            Event::Xg { .. } => {} // XGworks' own events (WAVE, MCI …) are not MIDI
             Event::Sysex { t, status, data } => {
                 let mut m = vec![*status];
                 m.extend_from_slice(data);
@@ -925,7 +1014,31 @@ pub struct EditTrack {
     /// XGworks' unnamed first track (tempo / markers / setup); not listed in
     /// the Track View.
     pub conductor: bool,
+    /// The song's `S4ST` payload (XGworks' Style track: style parts' ports /
+    /// channels …) as loaded; kept on the first track and written back.
+    /// Empty = XGworks' defaults (`default_s4st`).
+    pub style_trk: Vec<u8>,
+    /// The song's score data as loaded (`SCRS` / `SCRA` / `SCRD`: score
+    /// sequences, articulations, display — made by XGworks' Staff window),
+    /// kept on the first track and written back. Empty = none (each chunk
+    /// then holds a count of 0, as XGworks writes it).
+    pub score: Vec<([u8; 4], Vec<u8>)>,
+    /// The unused S4WT rows of a loaded .XWS by pool row (empty = a used
+    /// row), kept on the first track and written back as they were; other
+    /// rows get `empty_s4wt`.
+    pub empty_rows: Vec<Vec<u8>>,
+    /// The song's style blocks (`S4SB`, with their phrases and setups), kept
+    /// on the first track.
+    pub styles: Vec<style::StyleBlock>,
+    /// The WAV files the song carries (`S4WV`, "with Wave"), kept on the
+    /// first track and written back.
+    pub waves: Vec<wave::WaveFile>,
 }
+
+/// XGworks' score chunks in the order it writes them after `S4ST`
+/// (`CSmf::SaveScrSeq` / `SaveScrArt` / `SaveScrDsp`): each is a BE32 count
+/// of items, then the items.
+pub const SCORE_CHUNKS: [&[u8; 4]; 3] = [b"SCRS", b"SCRA", b"SCRD"];
 
 /// Instrument types of the Track View "Ins" column / Instrument Type dialog,
 /// indexed by the top byte of `CTrk::InstType`.
@@ -1001,6 +1114,13 @@ impl EditTrack {
     pub fn wav_vol(&self) -> u8 {
         self.hdr(12)
     }
+    pub fn set_wav_vol(&mut self, v: u8) {
+        self.hdr_set(12, v.min(127))
+    }
+    /// Type 1 MIDI / 2 WAVE (the Track View's Type column).
+    pub fn set_track_type(&mut self, ty: u8) {
+        self.hdr_set(0, ty)
+    }
     /// The "Ins" column text, formatted like XGworks ("Normal", "Drum",
     /// "Gtr Tab A-1", "Electone A-Upper"...). Transposing instruments are
     /// named from `Trk.ini [TransInst]` by the caller; this returns its index.
@@ -1032,7 +1152,7 @@ pub fn parse_s4wt_blocks(pay: &[u8]) -> Option<(String, Vec<(u32, EditBlock)>)> 
     let mut i = 0x20usize;
     let name = read_cstring(pay, &mut i);
     let mut out = Vec::new();
-    while i + 32 <= pay.len() && pay[i] == 1 {
+    while i + 32 <= pay.len() && pay[i] != 0 {
         let raw = pay[i..i + 32].to_vec();
         let (start, end, idx) = (be_u32(pay, i + 2), be_u32(pay, i + 6), be_u32(pay, i + 10));
         i += 32;
@@ -1063,6 +1183,9 @@ pub fn edit_model(data: &[u8]) -> (Vec<EditTrack>, u16) {
                 other => others.push(other),
             }
         }
+        // a note is complete at its note-off, so the notes come in the order
+        // they end: by start (stable), as the jobs and editors expect
+        notes.sort_by_key(|n| n.tick);
         out.push(EditTrack { name, channel: ch, notes, others, ..Default::default() });
     }
     (out, ppqn)
@@ -1072,17 +1195,32 @@ fn edit_model_xws(data: &[u8]) -> (Vec<EditTrack>, u16) {
     let mut ppqn = 480u16;
     let mut blocks: Vec<&[u8]> = Vec::new();
     let mut s4wt: Vec<&[u8]> = Vec::new();
+    let mut s4st: Vec<u8> = Vec::new();
+    let mut score: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    let mut empty_rows: Vec<Vec<u8>> = Vec::new();
+    let mut s4sb: Vec<&[u8]> = Vec::new();
+    let mut waves = Vec::new();
     for c in iter_chunks(data) {
         match &c.tag {
             b"S4WH" => ppqn = parse_s4wh(c.payload).ppqn.max(1),
             b"S4WB" => blocks.push(c.payload),
             b"S4WT" => s4wt.push(c.payload),
+            b"S4ST" => s4st = c.payload.to_vec(),
+            b"S4SB" => s4sb.push(c.payload),
+            b"S4WV" => waves = wave::parse_s4wv(c.payload),
+            t if SCORE_CHUNKS.contains(&t) => score.push((*t, c.payload.to_vec())),
             _ => {}
         }
     }
     let mut out = Vec::new();
     for (k, pay) in s4wt.iter().enumerate() {
-        let Some((name, pls)) = parse_s4wt_blocks(pay) else { continue };
+        let Some((name, pls)) = parse_s4wt_blocks(pay) else {
+            if pay.len() == 33 && pay[0] == 0 {
+                empty_rows.resize(k, Vec::new());
+                empty_rows.push(pay.to_vec());
+            }
+            continue;
+        };
         let mut t = EditTrack {
             name: name.clone(),
             channel: pay[2] & 0x0F,
@@ -1106,6 +1244,16 @@ fn edit_model_xws(data: &[u8]) -> (Vec<EditTrack>, u16) {
         t.blocks.sort_by_key(|b| b.start);
         out.push(t);
     }
+    if let Some(first) = out.first_mut() {
+        first.style_trk = s4st;
+        first.empty_rows = empty_rows;
+        first.waves = waves;
+        first.styles = s4sb.iter().filter_map(|p| style::StyleBlock::parse(p, &blocks)).collect();
+        // only score data that holds something needs keeping
+        if score.iter().any(|(_, p)| p.iter().any(|&b| b != 0)) {
+            first.score = score;
+        }
+    }
     (out, ppqn)
 }
 
@@ -1126,14 +1274,59 @@ fn edit_track_end(t: &EditTrack) -> u32 {
         .unwrap_or(0)
 }
 
+/// Meta events XGworks keeps in the master track (S4WT row 0) when it reads
+/// an SMF (checked: XGworks' own import of a format-0 song put text 01,
+/// copyright 02, title 03, marker 06, cue 07, tempo 51, time signature 58,
+/// key 59 and sequencer-specific 7F (XF) there; lyrics 05 stay in the track).
+const MASTER_META: [u8; 9] = [0x01, 0x02, 0x03, 0x06, 0x07, 0x51, 0x58, 0x59, 0x7F];
+
+/// XGworks always reads S4WT row 0 as the master track (tempo / markers …);
+/// channel events found there are spread over new tracks on load. A model
+/// from an SMF has no conductor: when its first track holds more than meta
+/// events (a format-0 song), the master track is written in front of it with
+/// that track's master meta events, as XGworks' own SMF import does.
+fn with_master_row(tracks: &[EditTrack]) -> std::borrow::Cow<'_, [EditTrack]> {
+    let Some(first) = tracks.first() else { return tracks.into() };
+    let only_meta = first.notes.is_empty() && first.others.iter().all(|e| matches!(e, Event::Meta { .. }));
+    if first.conductor || only_meta {
+        return tracks.into();
+    }
+    let mut rest = first.clone();
+    let (master, keep): (Vec<Event>, Vec<Event>) = rest
+        .others
+        .drain(..)
+        .partition(|e| matches!(e, Event::Meta { mtype, .. } if MASTER_META.contains(mtype)));
+    rest.others = keep;
+    let conductor = EditTrack {
+        others: master,
+        conductor: true,
+        style_trk: std::mem::take(&mut rest.style_trk),
+        score: std::mem::take(&mut rest.score),
+        empty_rows: std::mem::take(&mut rest.empty_rows),
+        styles: std::mem::take(&mut rest.styles),
+        waves: std::mem::take(&mut rest.waves),
+        ..Default::default()
+    };
+    let mut out = Vec::with_capacity(tracks.len() + 1);
+    out.push(conductor);
+    out.push(rest);
+    out.extend_from_slice(&tracks[1..]);
+    out.into()
+}
+
 /// Serialize an edited model back to an `.XWS`: one S4WB per block, one S4WT
 /// per track (original header and placement bytes kept), pool padded to 101.
 pub fn write_xws(tracks: &[EditTrack], ppqn: u16) -> Vec<u8> {
+    let tracks = with_master_row(tracks);
+    let tracks = &tracks[..];
     let mut blocks: Vec<Vec<u8>> = Vec::new();
     let mut s4wt: Vec<Vec<u8>> = Vec::new();
-    for (k, t) in tracks.iter().enumerate() {
-        let name = if t.name.is_empty() && !t.conductor { format!("Track{}", k) } else { t.name.clone() };
-        let spans: Vec<EditBlock> = if t.blocks.is_empty() {
+    for t in tracks.iter() {
+        // an unnamed track stays unnamed, as XGworks saves it
+        let name = t.name.clone();
+        let spans: Vec<EditBlock> = if t.blocks.is_empty() && t.notes.is_empty() && t.others.is_empty() {
+            Vec::new() // a track without blocks (XGworks keeps such rows)
+        } else if t.blocks.is_empty() {
             vec![EditBlock { name: name.clone(), start: 0, end: edit_track_end(t), raw: Vec::new() }]
         } else {
             t.blocks.clone()
@@ -1165,7 +1358,10 @@ pub fn write_xws(tracks: &[EditTrack], ppqn: u16) -> Vec<u8> {
             let end = b.end.max(b.start.wrapping_add(last));
             blocks.push(encode_s4wb(evs));
             let mut pl = if b.raw.len() == 32 { b.raw.clone() } else { vec![0u8; 32] };
-            pl[0] = 1;
+            // the block's type as loaded (`CBlk::GetType`), else 1
+            if pl[0] == 0 {
+                pl[0] = 1;
+            }
             pl[1] = 0;
             pl[2..6].copy_from_slice(&b.start.to_be_bytes());
             pl[6..10].copy_from_slice(&end.to_be_bytes());
@@ -1175,9 +1371,15 @@ pub fn write_xws(tracks: &[EditTrack], ppqn: u16) -> Vec<u8> {
         }
         s4wt.push(rec);
     }
+    // the loaded song's unused rows as they were, then XGworks' new ones
+    let kept = tracks.iter().map(|t| &t.empty_rows).find(|r| !r.is_empty());
     while s4wt.len() < TRACK_POOL {
-        s4wt.push(build_s4wt("", 0, 0, 0, false));
+        let row = s4wt.len();
+        let own = kept.and_then(|r| r.get(row)).filter(|r| !r.is_empty());
+        s4wt.push(own.cloned().unwrap_or_else(|| empty_s4wt(row)));
     }
+    // style blocks: their phrase / setup blocks join the S4WB pool
+    let styles: Vec<Vec<u8>> = tracks.iter().flat_map(|t| &t.styles).map(|s| s.encode(&mut blocks)).collect();
     let mut out = Vec::new();
     push_chunk(&mut out, b"S4WH", &build_s4wh(blocks.len() as u32, ppqn));
     for b in &blocks {
@@ -1186,7 +1388,24 @@ pub fn write_xws(tracks: &[EditTrack], ppqn: u16) -> Vec<u8> {
     for s in &s4wt {
         push_chunk(&mut out, b"S4WT", s);
     }
-    push_chunk(&mut out, b"S4ST", &vec![0u8; 138]);
+    // the song's own Style track (whichever track carries it after edits)
+    let mut st = tracks.iter().map(|t| &t.style_trk).find(|s| !s.is_empty()).cloned().unwrap_or_else(default_s4st);
+    style::set_count(&mut st, styles.len());
+    push_chunk(&mut out, b"S4ST", &st);
+    for p in &styles {
+        push_chunk(&mut out, b"S4SB", p);
+    }
+    // the score chunks: the song's own, else empty (a count of 0) like XGworks 4.0
+    let score = tracks.iter().map(|t| &t.score).find(|s| !s.is_empty());
+    for tag in SCORE_CHUNKS {
+        let own = score.and_then(|s| s.iter().find(|(t, _)| t == tag)).map(|(_, p)| p.as_slice());
+        push_chunk(&mut out, tag, own.unwrap_or(&[0, 0, 0, 0]));
+    }
+    // the WAV files, as "XGworks Original File with Wave" carries them
+    let waves = wave::song_waves(tracks);
+    if !waves.is_empty() {
+        push_chunk(&mut out, b"S4WV", &wave::encode_s4wv(waves));
+    }
     out
 }
 
@@ -1230,6 +1449,7 @@ pub fn edit_playback_plan(tracks: &[EditTrack], ppqn: u16) -> Vec<(f64, usize, V
                     msgs.push((t.wrapping_add(*gate), k, vec![0x90 | ch, *note, 0]));
                 }
                 Event::Chan { t, data } => msgs.push((*t, k, data.clone())),
+                Event::Xg { .. } => {} // XGworks' own events (WAVE, MCI …) are not MIDI
                 Event::Sysex { t, status, data } => {
                     let mut m = vec![*status];
                     m.extend_from_slice(data);
@@ -1240,6 +1460,31 @@ pub fn edit_playback_plan(tracks: &[EditTrack], ppqn: u16) -> Vec<(f64, usize, V
                 }
                 Event::Meta { .. } => {}
             }
+        }
+    }
+    // the Style track plays after the tracks, tagged by part: one past the
+    // last track + its channel (so a player can give each part its port)
+    tempos.extend(style::style_tempos(tracks));
+    for e in style::style_events(tracks) {
+        let k = tracks.len()
+            + match &e {
+                Event::Note { ch, .. } => *ch as usize,
+                Event::Chan { data, .. } => data.first().map_or(0, |b| (b & 0x0F) as usize),
+                _ => 0,
+            };
+        match e {
+            Event::Note { t, ch, note, vel, gate } => {
+                msgs.push((t, k, vec![0x90 | ch, note, vel]));
+                msgs.push((t.wrapping_add(gate), k, vec![0x90 | ch, note, 0]));
+            }
+            Event::Chan { t, data } => msgs.push((t, k, data)),
+            Event::Xg { .. } => {} // XGworks' own events (WAVE, MCI …) are not MIDI
+            Event::Sysex { t, status, data } => {
+                let mut m = vec![status];
+                m.extend(data);
+                msgs.push((t, k, m));
+            }
+            Event::Meta { .. } => {}
         }
     }
     if tempos.iter().all(|x| x.0 != 0) {

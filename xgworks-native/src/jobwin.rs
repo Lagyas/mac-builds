@@ -25,10 +25,32 @@ pub enum Job {
     TransposeChord,
     Control,
     Stretch,
+    Articulation,
+}
+
+/// The step's name in the song's history: XGworks' own undo names
+/// (string table 981–988) where it has one, else the menu entry.
+pub fn undo_name(j: Job) -> &'static str {
+    match j {
+        Job::Transpose => "Transpose",
+        Job::Velocity => "Change velocity",
+        Job::Gate => "Change gate time",
+        Job::Shift => "Move",
+        Job::Sort => "Chord sort",
+        Job::Separate => "Separate chord",
+        Job::Thin => "Thin out",
+        Job::Quantize => "Quantize",
+        Job::CreateMeasure => "Create Measure",
+        Job::DeleteMeasure => "Delete Measure",
+        Job::TransposeChord => "Transpose Chord",
+        Job::Control => "Modify Control Data",
+        Job::Stretch => "Stretch Time",
+        Job::Articulation => "Score Articulation",
+    }
 }
 
 /// Menu entries in the original's order and wording.
-pub const JOB_MENU: [(Job, &str); 13] = [
+pub const JOB_MENU: [(Job, &str); 14] = [
     (Job::Transpose, "Transpose ..."),
     (Job::Velocity, "Velocity Modify ..."),
     (Job::Gate, "Gate Time Modify ..."),
@@ -42,6 +64,7 @@ pub const JOB_MENU: [(Job, &str); 13] = [
     (Job::TransposeChord, "Transpose Chord..."),
     (Job::Control, "Modify Control Data..."),
     (Job::Stretch, "Stretch Time..."),
+    (Job::Articulation, "Articulation..."),
 ];
 
 const CTRL_KINDS: [&str; 4] = ["Poly After Touch", "Control Change", "Ch After Touch", "Pitch Bend"];
@@ -71,6 +94,9 @@ pub struct JobState {
     ctl_to: u8,
     ctl: (bool, i32, i32),
     stretch: (u32, i32),
+    /// Articulation: kind, template file, accidentals above / below
+    /// (0 = from the key, 1..5 = bb b nat # x), crescendo from → to.
+    art: (usize, usize, usize, usize, u8, u8),
     error: String,
 }
 
@@ -127,6 +153,7 @@ impl JobState {
             ctl_to: 0,
             ctl: (true, 100, 0),
             stretch: (100, 0),
+            art: (0, usize::MAX, 0, 0, 64, 127),
             error: String::new(),
         }
     }
@@ -179,10 +206,11 @@ pub fn ui(ctx: &egui::Context, st: &mut JobState, cx: &JobCtx, tracks: &mut Vec<
         Job::TransposeChord => "Transpose Chord",
         Job::Control => "Modify Control Data",
         Job::Stretch => "Stretch Time",
+        Job::Articulation => "Score Articulation",
     };
     let sel = !cx.selected.is_empty();
     let has_track = !matches!(job, Job::CreateMeasure | Job::DeleteMeasure | Job::TransposeChord);
-    let has_notes = matches!(job, Job::Transpose | Job::Velocity | Job::Gate | Job::Quantize);
+    let has_notes = matches!(job, Job::Transpose | Job::Velocity | Job::Gate | Job::Quantize | Job::Articulation);
     let has_range = !matches!(job, Job::CreateMeasure | Job::DeleteMeasure);
     let mut result = None;
     let mut open = true;
@@ -409,6 +437,56 @@ fn job_fields(ui: &mut egui::Ui, job: Job, st: &mut JobState, cx: &JobCtx) {
             let (lo, hi) = if st.ctl_kind == 3 { (-8192, 8191) } else { (0, 127) };
             modify_fields(ui, &mut st.ctl, lo, hi, lo - hi, hi - lo);
         }
+        Job::Articulation => {
+            use xgworks_core::artic;
+            let (kind, name) = artic::ALL[st.art.0.min(artic::ALL.len() - 1)];
+            egui::Grid::new("art_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                ui.label("Mark");
+                egui::ComboBox::from_id_source("art_kind").width(200.0).selected_text(name).show_ui(ui, |ui| {
+                    for (k, (_, n)) in artic::ALL.iter().enumerate() {
+                        if ui.selectable_value(&mut st.art.0, k, *n).clicked() {
+                            st.art.1 = usize::MAX;
+                        }
+                    }
+                });
+                ui.end_row();
+                if let Some((dir, files, dflt)) = kind.templates() {
+                    ui.label("Template");
+                    let cur = if st.art.1 < files.len() { st.art.1 } else { dflt };
+                    egui::ComboBox::from_id_source("art_file").width(200.0).selected_text(format!("{dir}\\{}", files[cur])).show_ui(ui, |ui| {
+                        for (k, f) in files.iter().enumerate() {
+                            if ui.selectable_label(k == cur, format!("{f}{}", if k == dflt { "  (default)" } else { "" })).clicked() {
+                                st.art.1 = k;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    const ACC: [&str; 6] = ["key", "bb", "b", "natural", "#", "x"];
+                    for (lbl, v) in [("Upper note", &mut st.art.2), ("Lower note", &mut st.art.3)] {
+                        ui.label(lbl);
+                        ui.horizontal(|ui| {
+                            for (k, a) in ACC.iter().enumerate() {
+                                ui.radio_value(v, k, *a);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                }
+                if matches!(kind, artic::Artic::Crescendo | artic::Artic::Decrescendo) {
+                    if st.art.4 < st.art.5 && kind == artic::Artic::Decrescendo || st.art.4 > st.art.5 && kind == artic::Artic::Crescendo {
+                        std::mem::swap(&mut st.art.4, &mut st.art.5);
+                    }
+                    ui.label("Expression");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut st.art.4).range(0..=127));
+                        ui.label("→");
+                        ui.add(egui::DragValue::new(&mut st.art.5).range(0..=127));
+                    });
+                    ui.end_row();
+                }
+            });
+            ui.label(egui::RichText::new("As XGworks' Score Articulation (Art.dll) plays the mark, written into the notes as MIDI data. Ornaments use the templates in XG4\\ArtData.").small());
+        }
         Job::Stretch => {
             egui::Grid::new("stretch_grid").num_columns(2).show(ui, |ui| {
                 ui.label("Stretch");
@@ -533,6 +611,24 @@ fn run(job: Job, st: &mut JobState, cx: &JobCtx, tracks: &mut Vec<EditTrack>, be
             let sc = scope()?;
             before(tracks);
             format!("Stretch Time: {} event(s).", jobs::stretch_time(tracks, &sc, st.stretch.0, st.stretch.1))
+        }
+        Job::Articulation => {
+            use xgworks_core::artic;
+            let sc = scope()?;
+            let (kind, name) = artic::ALL[st.art.0.min(artic::ALL.len() - 1)];
+            let acc = |k: usize| if k == 0 { None } else { Some(k as i8 - 3) };
+            let file = match kind.templates() {
+                Some((_, files, dflt)) => if st.art.1 < files.len() { st.art.1 } else { dflt },
+                None => 0,
+            };
+            let o = artic::Opts { kind, file, acc_up: acc(st.art.2), acc_dn: acc(st.art.3), expr_from: st.art.4, expr_to: st.art.5 };
+            let load = |dir: &str, f: &str| crate::platform::read(&crate::platform::xg4(&format!("ArtData/{dir}/{f}")));
+            // check the template before the song changes
+            let mut probe = tracks.clone();
+            artic::apply(&mut probe, &sc, &o, cx.ppqn as u16, &load)?;
+            before(tracks);
+            let n = artic::apply(tracks, &sc, &o, cx.ppqn as u16, &load)?;
+            format!("Articulation {name}: {n} note(s).")
         }
     };
     Ok(msg)

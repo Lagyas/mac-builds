@@ -462,7 +462,7 @@ impl App {
             tick += step;
         }
         let n = evs.len();
-        self.tv_snapshot();
+        self.tv_snapshot("Insert XG parameters");
         let tr = &mut self.edit[ti];
         tr.others.extend(evs);
         tr.others.sort_by_key(|e| e.t());

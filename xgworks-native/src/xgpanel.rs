@@ -634,9 +634,8 @@ impl XgEditor {
         let tex = self.panel.sprites.as_ref().and_then(|s| s.get(&BM_TOOLS)).map(|t| t.id());
         for (k, x) in TOOL_X.iter().enumerate() {
             let br = r(*x, 3.0, 22.0, 21.0).translate(o.to_vec2());
-            // no MIDI input in the browser
-            let ready = !(k == 6 && cfg!(target_arch = "wasm32"));
-            let tip = if ready { TIPS[k] } else { "Receive XG Bulk (not in the browser version: no MIDI input)" };
+            let ready = true;
+            let tip = TIPS[k];
             let resp = ui.interact(br, ui.id().with(("xgtool", k)), Sense::click()).on_hover_text(tip);
             let down = k == 9 && self.recording;
             if down {

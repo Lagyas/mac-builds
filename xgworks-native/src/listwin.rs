@@ -16,7 +16,7 @@ use crate::platform::{Duration, Instant};
 use eframe::egui::{self, pos2, vec2, Color32, FontFamily, FontId, Rect, Sense, Stroke};
 use xgworks_core::listev::{self, Fmt, ListNames, NewKind, Row, RowText, TimeMap, FILTER_KINDS};
 use xgworks_core::xgtbl::XgTable;
-use xgworks_core::{EditNote, EditTrack, Event};
+use xgworks_core::{EditTrack, Event};
 
 use crate::{clip, icons};
 
@@ -78,7 +78,6 @@ struct InsertDlg {
     step: u32,
 }
 
-type Snap = Vec<(usize, Vec<EditNote>, Vec<Event>)>;
 
 pub struct ListState {
     /// Master Track window (Master.hlp): the master track's meta events
@@ -112,8 +111,10 @@ pub struct ListState {
     font_dlg: Option<(String, f32)>,
     /// "XG Settings" dialog being edited.
     xg_dlg: Option<listev::XgDisp>,
-    undo: Vec<Snap>,
-    redo: Vec<Snap>,
+    /// Steps made this frame, for the song's history (the app takes them).
+    pub history_out: Vec<crate::history::Step>,
+    /// Ctrl+Z (true) / Ctrl+Y (false) given here: the app walks the history.
+    pub undo_req: Option<bool>,
     offs: Vec<(Instant, usize, [u8; 3])>,
     drag: Option<usize>,
     resize: Option<(usize, f32, f32)>,
@@ -166,8 +167,8 @@ impl ListState {
             filter_dlg: None,
             xg_dlg: None,
             font_dlg: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
+            history_out: Vec::new(),
+            undo_req: None,
             offs: Vec::new(),
             drag: None,
             resize: None,
@@ -213,24 +214,16 @@ impl ListState {
             .collect()
     }
 
-    fn snapshot(&mut self, tracks: &[EditTrack]) {
-        let mut ts: Vec<usize> = self.spans.iter().map(|s| s.track).collect();
-        ts.sort_unstable();
-        ts.dedup();
-        self.undo.push(ts.into_iter().filter_map(|ti| tracks.get(ti).map(|t| (ti, t.notes.clone(), t.others.clone()))).collect());
-        if self.undo.len() > 100 {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
+    /// The listed tracks' notes / events before an edit named `name`
+    /// (XGworks' undo names), handed to the song's history.
+    fn snapshot(&mut self, tracks: &[EditTrack], name: &str) {
+        let step = crate::history::Step::tracks(name, tracks, self.spans.iter().map(|s| s.track));
+        self.history_out.push(step);
     }
 
-    fn restore(tracks: &mut [EditTrack], snap: Snap) -> Snap {
-        snap.into_iter()
-            .filter_map(|(ti, n, o)| {
-                let t = tracks.get_mut(ti)?;
-                Some((ti, std::mem::replace(&mut t.notes, n), std::mem::replace(&mut t.others, o)))
-            })
-            .collect()
+    /// After the song's history was walked: indices may point elsewhere.
+    pub fn after_undo(&mut self) {
+        self.sel.clear();
     }
 
     fn ident(tracks: &[EditTrack], rows: &[Row], i: usize) -> Option<(usize, Event)> {
@@ -838,7 +831,7 @@ impl ListState {
     }
 
     fn apply(&mut self, tracks: &mut [EditTrack], rows: &[Row], r: &Row, e: Event, edited: &mut bool) {
-        self.snapshot(tracks);
+        self.snapshot(tracks, "Event change");
         let cur_ident = Some((r.track, e.clone()));
         self.remember(tracks, rows);
         listev::set_row_event(tracks, r, e);
@@ -872,7 +865,7 @@ impl ListState {
                 clip::announce(ctx, "events");
                 self.status = format!("{} event(s) copied.", evs.len());
                 if c == Cmd::Cut && !ids.is_empty() {
-                    self.snapshot(tracks);
+                    self.snapshot(tracks, "Cut event");
                     let rs: Vec<Row> = ids.iter().map(|&i| rows[i]).collect();
                     listev::remove_rows(tracks, &rs);
                     self.sel.clear();
@@ -890,7 +883,7 @@ impl ListState {
             Cmd::Delete => {
                 let ids = self.chosen(tracks, rows);
                 if !ids.is_empty() {
-                    self.snapshot(tracks);
+                    self.snapshot(tracks, "Delete event");
                     let rs: Vec<Row> = ids.iter().map(|&i| rows[i]).collect();
                     listev::remove_rows(tracks, &rs);
                     self.sel.clear();
@@ -933,14 +926,7 @@ impl ListState {
                     }
                 }
             }
-            Cmd::Undo | Cmd::Redo => {
-                let (from, to) = if c == Cmd::Undo { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-                if let Some(s) = from.pop() {
-                    to.push(Self::restore(tracks, s));
-                    self.sel.clear();
-                    *edited = true;
-                }
-            }
+            Cmd::Undo | Cmd::Redo => self.undo_req = Some(c == Cmd::Undo),
             Cmd::Dup | Cmd::DupSame => {
                 let Some(r) = rows.get(self.cursor).copied() else { return };
                 if !self.in_target(tracks, &r) {
@@ -951,7 +937,7 @@ impl ListState {
                     (Event::Note { gate, .. }, Cmd::Dup) => r.tick + gate,
                     _ => r.tick,
                 };
-                self.snapshot(tracks);
+                self.snapshot(tracks, "Copy events");
                 let n = listev::with_tick(&e, at);
                 listev::push_event(&mut tracks[r.track], n.clone());
                 self.want = Some((Some((r.track, n)), Vec::new()));
@@ -1015,7 +1001,7 @@ impl ListState {
                 let src = self.paste_src.take().unwrap_or_else(|| cx.clipboard.borrow().clone());
                 if let Some(s) = tgt {
                     let at = tm.from_mbc(loc[0], loc[1], loc[2]);
-                    self.snapshot(tracks);
+                    self.snapshot(tracks, "Paste event");
                     let ch = tracks[s.track].channel & 0x0F;
                     let mut ids = Vec::new();
                     for (rel, e) in src.iter() {
@@ -1056,7 +1042,7 @@ impl ListState {
                 let evs: Vec<(usize, Event)> = rs.iter().filter_map(|r| listev::row_event(tracks, r).map(|e| (r.track, e))).collect();
                 if let Some(t0) = evs.iter().map(|e| e.1.t()).min() {
                     let at = tm.from_mbc(loc[0], loc[1], loc[2]);
-                    self.snapshot(tracks);
+                    self.snapshot(tracks, "Move event");
                     listev::remove_rows(tracks, &rs);
                     let mut moved = Vec::new();
                     for (ti, e) in evs {
@@ -1112,7 +1098,7 @@ impl ListState {
                     if evs.is_empty() {
                         self.status = "Enter the bytes as hex, e.g. 43 10 4C 00 00 7E 00 F7.".into();
                     } else {
-                        self.snapshot(tracks);
+                        self.snapshot(tracks, "Insert event");
                         let mut last = None;
                         for e in evs {
                             listev::push_event(&mut tracks[s.track], e.clone());

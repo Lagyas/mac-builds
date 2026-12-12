@@ -156,6 +156,8 @@ impl TimeMap {
                 }
             }
         }
+        // style blocks with their own tempo (Style Tempo switches on)
+        tempo_ev.extend(crate::style::style_tempos(tracks).into_iter().map(|(t, us)| (t, us as f64)));
         sig_ev.sort_by_key(|s| s.0);
         tempo_ev.sort_by(|a, b| a.0.cmp(&b.0));
         let mut sigs = vec![(0u32, 0u32, 4u32, 4u32)];
@@ -441,6 +443,7 @@ impl<'a> Fmt<'a> {
             Event::Chan { data, .. } => self.chan(data, st),
             Event::Meta { mtype, data, .. } => meta_text(*mtype, data, self.names),
             Event::Sysex { t, status, data } => self.sysex(*t, *status, data),
+            Event::Xg { status, data, .. } => xg_text(*status, data, self.ppqn),
         }
     }
 
@@ -626,6 +629,32 @@ pub fn fx_type_name(msb: u8, lsb: u8) -> Option<&'static str> {
 }
 
 /// Note gate "[bb:ccc]" (quarter beats : clocks).
+/// The List's text for XGworks' own events: WAVE (file, gate), MCI (file,
+/// command), others as hex.
+fn xg_text(status: u8, data: &[u8], ppqn: u32) -> RowText {
+    let text = |d: &[u8], i: &mut usize| -> String {
+        let n = crate::read_varlen(d, i) as usize;
+        let end = (*i + n).min(d.len());
+        let s = crate::textenc::decode(&d[*i..end]);
+        *i = end;
+        s
+    };
+    match status & 0xF0 {
+        0x40 if data.len() >= 4 => {
+            let mut i = 4;
+            let f = text(data, &mut i);
+            RowText { ty: "Wave".into(), v: [f, gate_text(crate::be_u32(data, 0), ppqn), String::new()] }
+        }
+        0x50 => {
+            let mut i = 0;
+            let f = text(data, &mut i);
+            let c = text(data, &mut i);
+            RowText { ty: "MCI".into(), v: [f, c, String::new()] }
+        }
+        _ => RowText { ty: format!("XG {status:02X}"), v: [data.iter().take(8).map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" "), String::new(), String::new()] },
+    }
+}
+
 pub fn gate_text(gate: u32, ppqn: u32) -> String {
     format!("[{:02}:{:03}]", gate / ppqn.max(1), gate % ppqn.max(1))
 }
@@ -731,6 +760,7 @@ pub fn editable(e: &Event, col: usize) -> bool {
         },
         Event::Meta { mtype, .. } => col == 0 && matches!(mtype, 0x01..=0x07 | 0x51 | 0x58 | 0x59),
         Event::Sysex { .. } => col == 1,
+        Event::Xg { .. } => false,
     }
 }
 
@@ -887,7 +917,7 @@ pub fn set_value(e: &Event, col: usize, text: &str, ppqn: u32) -> Option<Event> 
 pub fn with_tick(e: &Event, tick: u32) -> Event {
     let mut e = e.clone();
     match &mut e {
-        Event::Note { t, .. } | Event::Chan { t, .. } | Event::Meta { t, .. } | Event::Sysex { t, .. } => *t = tick,
+        Event::Note { t, .. } | Event::Chan { t, .. } | Event::Meta { t, .. } | Event::Sysex { t, .. } | Event::Xg { t, .. } => *t = tick,
     }
     e
 }
@@ -1045,6 +1075,7 @@ pub fn filter_kind(e: &Event) -> usize {
         },
         Event::Sysex { .. } => 6,
         Event::Meta { .. } => 7,
+        Event::Xg { .. } => 8,
     }
 }
 

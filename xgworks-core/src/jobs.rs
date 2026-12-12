@@ -31,11 +31,11 @@ impl Scope {
         v
     }
 
-    fn has(&self, ti: usize, t: u32) -> bool {
+    pub(crate) fn has(&self, ti: usize, t: u32) -> bool {
         self.spans.iter().any(|&(k, a, b)| k == ti && t >= a && t < b)
     }
 
-    fn note_in(&self, ti: usize, n: &EditNote) -> bool {
+    pub(crate) fn note_in(&self, ti: usize, n: &EditNote) -> bool {
         self.has(ti, n.tick) && n.pitch >= self.note_lo && n.pitch <= self.note_hi
     }
 }
@@ -503,6 +503,32 @@ pub fn stretch_time(tracks: &mut [EditTrack], sc: &Scope, stretch: u32, offset: 
     n
 }
 
+/// Edit ▸ Initialize Master Track (Menu.hlp): every master-track event goes
+/// except the tempo and time signature at its start. Only meta events are
+/// master-track data here (an SMF's first track keeps its notes and channel
+/// events); XF chords stay, they are XGworks' separate chord track. A start
+/// without tempo / time signature gets XGworks' defaults (120, 4/4).
+/// Returns how many events were removed.
+pub fn initialize_master(t: &mut EditTrack) -> usize {
+    let before = t.others.len();
+    let keep = |e: &Event| match e {
+        Event::Meta { t: 0, mtype: 0x51 | 0x58, .. } => true,
+        Event::Meta { mtype: 0x7F, data, .. } => data.starts_with(&[0x43, 0x7B, 0x01]),
+        Event::Meta { .. } => false,
+        _ => true,
+    };
+    t.others.retain(keep);
+    let removed = before - t.others.len();
+    let has = |o: &[Event], k: u8| o.iter().any(|e| matches!(e, Event::Meta { t: 0, mtype, .. } if *mtype == k));
+    if !has(&t.others, 0x58) {
+        t.others.insert(0, Event::Meta { t: 0, mtype: 0x58, data: vec![4, 2, 24, 8] });
+    }
+    if !has(&t.others, 0x51) {
+        t.others.insert(0, Event::Meta { t: 0, mtype: 0x51, data: vec![0x07, 0xA1, 0x20] });
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,5 +605,32 @@ mod tests {
         transpose_chord(&mut c, 0, 10, 2); // C → D
         let Event::Meta { data, .. } = &c[0].others[0] else { panic!() };
         assert_eq!(data[3], 0x32);
+    }
+
+    #[test]
+    fn initialize_master_keeps_start_tempo_and_signature() {
+        let m = |t, mtype, data: &[u8]| Event::Meta { t, mtype, data: data.to_vec() };
+        let mut tr = EditTrack {
+            notes: vec![EditNote { tick: 0, dur: 10, pitch: 60, vel: 100 }],
+            others: vec![
+                m(0, 0x03, b"Song"),
+                m(0, 0x51, &[0x07, 0xA1, 0x20]),
+                m(0, 0x58, &[3, 2, 24, 8]),
+                m(960, 0x51, &[0x06, 0x1A, 0x80]),
+                m(960, 0x06, b"A"),
+                m(0, 0x7F, &[0x43, 0x7B, 0x01, 0x31, 0x00, 0x7F, 0x7F]),
+                Event::Chan { t: 0, data: vec![0xC0, 1] },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(initialize_master(&mut tr), 3);
+        assert_eq!(tr.notes.len(), 1);
+        let kinds: Vec<(u32, u8)> = tr.others.iter().filter_map(|e| match e { Event::Meta { t, mtype, .. } => Some((*t, *mtype)), _ => None }).collect();
+        assert_eq!(kinds, vec![(0, 0x51), (0, 0x58), (0, 0x7F)]);
+        assert!(tr.others.iter().any(|e| matches!(e, Event::Chan { .. })));
+        // a master track without them gets 120 and 4/4
+        let mut empty = EditTrack { others: vec![m(0, 0x06, b"x")], ..Default::default() };
+        initialize_master(&mut empty);
+        assert!(matches!(&empty.others[..], [Event::Meta { mtype: 0x51, .. }, Event::Meta { mtype: 0x58, .. }]));
     }
 }

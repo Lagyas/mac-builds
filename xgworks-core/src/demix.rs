@@ -68,6 +68,11 @@ fn derived(src: &EditTrack, name: String, ch: u8) -> EditTrack {
         blocks: src.blocks.clone(),
         header: src.header.clone(),
         conductor: false,
+        style_trk: Vec::new(), // the song's Style track stays on its own track
+        score: Vec::new(),
+        empty_rows: Vec::new(),
+        styles: Vec::new(),
+        waves: Vec::new(),
     };
     if ch == 9 {
         t.set_transpose(None); // drums are not transposed
