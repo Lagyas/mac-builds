@@ -72,7 +72,7 @@ pub fn import(dest: &mut Vec<EditTrack>, src: &[EditTrack], src_ppqn: u16, dst_p
             }
             for &bi in &picked {
                 let b = &t.blocks[bi];
-                nt.blocks.push(EditBlock { name: b.name.clone(), start: place(b.start), end: place(b.end.max(b.start)), raw: Vec::new() });
+                nt.blocks.push(EditBlock { name: b.name.clone(), start: place(b.start), end: place(b.end.max(b.start)), raw: Vec::new(), uid: 0, link: None });
             }
             for n in t.notes.iter().filter(|n| picked.contains(&block_owner(&t.blocks, n.tick))) {
                 nt.notes.push(crate::EditNote { tick: place(n.tick), dur: scale(n.dur).max(1), ..n.clone() });
@@ -159,8 +159,8 @@ mod tests {
                 name: "Bass".into(),
                 channel: 0,
                 blocks: vec![
-                    EditBlock { name: "Setup".into(), start: 0, end: 1920, raw: vec![] },
-                    EditBlock { name: "Bass".into(), start: 1920, end: 9600, raw: vec![] },
+                    EditBlock { name: "Setup".into(), start: 0, end: 1920, raw: vec![], uid: 0, link: None },
+                    EditBlock { name: "Bass".into(), start: 1920, end: 9600, raw: vec![], uid: 0, link: None },
                 ],
                 notes: vec![EditNote { tick: 100, dur: 10, pitch: 40, vel: 1 }, EditNote { tick: 2000, dur: 10, pitch: 41, vel: 1 }, EditNote { tick: 9000, dur: 10, pitch: 42, vel: 1 }],
                 ..Default::default()

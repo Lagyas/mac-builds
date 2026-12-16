@@ -103,7 +103,7 @@ impl App {
         }
         let mut open = true;
         if ctx.embed_viewports() {
-            open = super::embedded_window(ctx, "transport", "Transport", [830.0, 140.0], false, |ui| self.transport_ui(ui));
+            open = super::embedded_window(ctx, "transport", "Transport", [830.0, 140.0], false, false, |ui| self.transport_ui(ui));
         } else {
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("transport"),
@@ -173,7 +173,7 @@ impl App {
                     if big_button(ui, Sym::Play, "Play", self.playing && !self.recording, has, "Play (Space)").clicked() && !self.playing {
                         self.play();
                     }
-                    if big_button(ui, Sym::Rec, "Rec", self.rec_armed || self.recording, has && !self.recording, "Record the MIDI input into the selected track on Play (numpad +)").clicked() {
+                    if big_button(ui, Sym::Rec, "Rec", self.rec_armed || self.recording, has && !self.recording, "Record the MIDI input into the record track (Rec column) on Play (numpad +)").clicked() {
                         self.rec_armed = !self.rec_armed;
                         if self.rec_armed && self.in_dev.is_none() {
                             self.status = "Choose a MIDI input in Setup ▸ MIDI input.".into();

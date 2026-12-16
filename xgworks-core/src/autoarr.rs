@@ -53,7 +53,7 @@ impl Key {
         format!("{} {}", n[self.tonic as usize % 12], if self.minor { "minor" } else { "major" })
     }
 
-    fn scale(&self) -> [u8; 7] {
+    pub fn scale(&self) -> [u8; 7] {
         let st: [u8; 7] = if self.minor { [0, 2, 3, 5, 7, 8, 10] } else { [0, 2, 4, 5, 7, 9, 11] };
         st.map(|s| (s + self.tonic) % 12)
     }

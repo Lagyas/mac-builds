@@ -126,6 +126,10 @@ impl Pcm {
 
 /// A RIFF WAVE file: PCM 8 / 16 / 24 / 32 bit or 32-bit float, any channels.
 pub fn decode_wav(b: &[u8]) -> Option<Pcm> {
+    // an AIFF (Wave Editor TWE's Format Conversion) plays too
+    if b.len() >= 12 && &b[0..4] == b"FORM" {
+        return crate::twe::Sound::from_aiff(b).map(|s| s.to_pcm());
+    }
     if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return None;
     }
@@ -288,7 +292,7 @@ mod tests {
         t.set_track_type(2);
         t.set_wav_vol(90);
         t.others.push(wave_event(1920, &WaveEvent { port: 0, gate: 960, file: "C:\\WAVE\\hey.wav".into() }));
-        t.blocks.push(crate::EditBlock { name: "hey.wav".into(), start: 1920, end: 2880, raw: Vec::new() });
+        t.blocks.push(crate::EditBlock { name: "hey.wav".into(), start: 1920, end: 2880, raw: Vec::new(), uid: 0, link: None });
         let master = EditTrack { conductor: true, waves: vec![WaveFile { name: "C:\\WAVE\\hey.wav".into(), data: vec![1, 2, 3] }], ..Default::default() };
         let xws = crate::write_xws(&[master, t], 480);
         assert!(crate::iter_chunks(&xws).iter().any(|c| &c.tag == b"S4WV"));

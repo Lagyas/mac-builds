@@ -30,12 +30,12 @@ const PURPLE: Color32 = Color32::from_rgb(150, 60, 190);
 
 impl App {
     fn aa_selected_blocks(&self) -> Vec<(usize, u32, u32, String)> {
-        let bar = self.ppqn as u32 * 4;
+        let tm = self.time_map();
         self.blk_sel
             .iter()
             .filter_map(|&(ti, bi)| {
                 let t = self.edit.get(ti)?;
-                let b = super::track_blocks(t, bar).get(bi)?.clone();
+                let b = super::track_blocks(t, &tm).get(bi)?.clone();
                 let name = if b.name.is_empty() { t.name.clone() } else { b.name.clone() };
                 Some((ti, b.start, b.end, format!("{} {} [{}]", self.track_number(ti), name, self.time_map().to_mbc(b.start).0)))
             })

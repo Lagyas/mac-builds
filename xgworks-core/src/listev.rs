@@ -239,6 +239,34 @@ impl TimeMap {
         }
     }
 
+    /// Start of the measure `tick` is in.
+    pub fn bar_floor(&self, tick: u32) -> u32 {
+        self.from_mbc(self.to_mbc(tick).0, 1, 0)
+    }
+
+    /// Start of the measure after the one `tick` is in.
+    pub fn next_bar(&self, tick: u32) -> u32 {
+        self.from_mbc(self.to_mbc(tick).0 + 1, 1, 0)
+    }
+
+    /// The measure start nearest to `tick`.
+    pub fn bar_round(&self, tick: u32) -> u32 {
+        let (a, b) = (self.bar_floor(tick), self.next_bar(tick));
+        if tick - a < b - tick { a } else { b }
+    }
+
+    /// `tick` rounded up to a measure start.
+    pub fn bar_ceil(&self, tick: u32) -> u32 {
+        let a = self.bar_floor(tick);
+        if a == tick { a } else { self.next_bar(tick) }
+    }
+
+    /// `tick` moved by whole measures (same beat and clock), not before the start.
+    pub fn shift_bars(&self, tick: u32, bars: i64) -> u32 {
+        let (m, b, c) = self.to_mbc(tick);
+        self.from_mbc((m as i64 + bars).max(1) as u32, b, c)
+    }
+
     /// Tick from the three location values (as typed: measure/beat/clock or min/sec/msec).
     pub fn loc_tick(&self, v: [u32; 3], time_mode: bool) -> u32 {
         if time_mode {
@@ -1149,5 +1177,9 @@ mod tests {
         let tm = TimeMap::new(&[t], 480);
         assert_eq!(tm.to_mbc(1920 + 1440), (3, 1, 0));
         assert_eq!(tm.from_mbc(3, 1, 0), 1920 + 1440);
+        // measures of 1920, then 1440 ticks
+        assert_eq!((tm.bar_floor(1920 + 100), tm.next_bar(1920 + 100), tm.bar_ceil(1920 + 100)), (1920, 3360, 3360));
+        assert_eq!((tm.bar_ceil(3360), tm.bar_round(3360 + 700), tm.bar_round(3360 + 800)), (3360, 3360, 4800));
+        assert_eq!((tm.shift_bars(3360, -1), tm.shift_bars(0, -3), tm.shift_bars(1920, 2)), (1920, 0, 4800));
     }
 }

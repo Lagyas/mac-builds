@@ -96,6 +96,19 @@ mod imp {
             f32::from_bits(self.peak.swap(0, Ordering::Relaxed))
         }
 
+        pub fn rate(&self) -> u32 {
+            self.rate
+        }
+
+        pub fn channels(&self) -> u16 {
+            self.channels
+        }
+
+        /// The samples (interleaved) recorded after the first `from`.
+        pub fn since(&self, from: usize) -> Vec<f32> {
+            self.buf.lock().map(|b| b.get(from..).map(|s| s.to_vec()).unwrap_or_default()).unwrap_or_default()
+        }
+
         pub fn finish(self) -> Pcm {
             let samples = std::mem::take(&mut *self.buf.lock().unwrap());
             Pcm { rate: self.rate, channels: self.channels, samples }
@@ -116,6 +129,15 @@ mod imp {
     impl WaveRec {
         pub fn peak(&self) -> f32 {
             0.0
+        }
+        pub fn rate(&self) -> u32 {
+            44100
+        }
+        pub fn channels(&self) -> u16 {
+            1
+        }
+        pub fn since(&self, _from: usize) -> Vec<f32> {
+            Vec::new()
         }
         pub fn finish(self) -> Pcm {
             Pcm::default()
@@ -174,6 +196,18 @@ mod imp {
             globalThis.xgwRecLast = { rate: r.rate, channels: r.channels };
             return all;
         }
+        export function rec_since(n) {
+            const r = rec; if (!r) return new Float32Array(0);
+            let tot = 0; for (const c of r.chunks) tot += c.length;
+            if (tot <= n) return new Float32Array(0);
+            const out = new Float32Array(tot - n); let o = 0, pos = 0;
+            for (const c of r.chunks) {
+                const a = Math.max(0, n - pos);
+                if (a < c.length) { out.set(c.subarray(a), o); o += c.length - a; }
+                pos += c.length;
+            }
+            return out;
+        }
         export function rec_last_rate() { return globalThis.xgwRecLast ? globalThis.xgwRecLast.rate : 44100; }
         export function rec_last_channels() { return globalThis.xgwRecLast ? globalThis.xgwRecLast.channels : 1; }
     "#)]
@@ -183,6 +217,9 @@ mod imp {
         fn rec_peak() -> f32;
         fn rec_stop() -> Vec<f32>;
         fn rec_last_rate() -> f32;
+        fn rec_since(n: usize) -> Vec<f32>;
+        fn rec_rate() -> f32;
+        fn rec_channels() -> u32;
         fn rec_last_channels() -> u32;
     }
 
@@ -205,6 +242,16 @@ mod imp {
         /// A failure after start (permission refused) shows here.
         pub fn error(&self) -> String {
             rec_error()
+        }
+        pub fn rate(&self) -> u32 {
+            rec_rate() as u32
+        }
+        pub fn channels(&self) -> u16 {
+            rec_channels().max(1) as u16
+        }
+        /// The samples (interleaved) recorded after the first `from`.
+        pub fn since(&self, from: usize) -> Vec<f32> {
+            rec_since(from)
         }
         pub fn finish(self) -> Pcm {
             let samples = rec_stop();

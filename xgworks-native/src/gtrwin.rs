@@ -7,7 +7,12 @@
 //! double-click = Fret dialog (another fret). Pencil: click a string = Fret
 //! dialog (frets 0–24) → a new note of the set length and velocity. Eraser:
 //! click = delete. Keys: Del, ↑ / ↓ move the selection a string, ← / → a
-//! grid step. Velocity lane: drag a bar. Opening: Grouping dialog (a group's
+//! grid step. Velocity lane: drag a bar. Bond: click a fret number = join it
+//! with the next one of the same pitch on its string (one longer note), drag a
+//! frame = join each pitch's notes in it. Ctrl+drag copies (Ctrl+Alt also to
+//! another string); Ctrl+C / X / V and the pop-up menus (right click: the
+//! tools, Key/Time Signature Settings, Paste at the green cursor, the string's
+//! block Properties; on a fret number: Copy) as in GtrAr.hlp. Opening: Grouping dialog (a group's
 //! tracks, channels, tuning) or, for a block of another track, the 6-string
 //! Split dialog (`gtrtab::split`, the source track muted).
 
@@ -20,7 +25,49 @@ pub enum Tool {
     Arrow,
     Pencil,
     Eraser,
+    /// GtrAr.hlp "ボンドツール": joins notes of the same fret on a string.
+    Bond,
 }
+
+/// Bond on a click: note `i` and the next note of its pitch on the string
+/// become one (a gap between them is filled). False when there is none.
+pub fn bond_next(notes: &mut Vec<EditNote>, i: usize) -> bool {
+    let Some(n) = notes.get(i).cloned() else { return false };
+    let next = notes.iter().enumerate().filter(|(k, m)| *k != i && m.pitch == n.pitch && m.tick > n.tick).min_by_key(|(_, m)| m.tick).map(|(k, _)| k);
+    let Some(j) = next else { return false };
+    let end = (notes[j].tick + notes[j].dur).max(n.tick + n.dur);
+    notes[i].dur = end - n.tick;
+    notes.remove(j);
+    true
+}
+
+/// Bond over a frame: the notes `idx` of a string, each pitch's ones joined
+/// into its first (other frets between are skipped). Returns the notes removed.
+pub fn bond_all(notes: &mut Vec<EditNote>, idx: &[usize]) -> usize {
+    let mut gone: Vec<usize> = Vec::new();
+    let mut pitches: Vec<u8> = idx.iter().filter_map(|&i| notes.get(i).map(|n| n.pitch)).collect();
+    pitches.sort();
+    pitches.dedup();
+    for p in pitches {
+        let mut group: Vec<usize> = idx.iter().copied().filter(|&i| notes.get(i).is_some_and(|n| n.pitch == p)).collect();
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort_by_key(|&i| notes[i].tick);
+        let first = group[0];
+        let end = group.iter().map(|&i| notes[i].tick + notes[i].dur).max().unwrap_or(0);
+        notes[first].dur = end - notes[first].tick;
+        gone.extend_from_slice(&group[1..]);
+    }
+    gone.sort_by(|a, b| b.cmp(a));
+    gone.dedup();
+    for &i in &gone {
+        notes.remove(i);
+    }
+    gone.len()
+}
+
+const TOOLS: [(Tool, &str); 4] = [(Tool::Arrow, "Arrow"), (Tool::Pencil, "Pencil"), (Tool::Eraser, "Eraser"), (Tool::Bond, "Bond")];
 
 /// Grid choices (ticks at 480 ppqn): 1/4, 1/8, 1/16, 1/32 and triplets.
 const GRIDS: [(&str, u32); 6] = [("1/4", 480), ("1/8", 240), ("1/16", 120), ("1/32", 60), ("1/8 T", 160), ("1/16 T", 80)];
@@ -49,6 +96,15 @@ pub struct GtrWin {
     pub staff: Option<crate::staff::StaffInfo>,
     /// The pitch bend window: technique and file (indices into `gtrtab::BENDS`).
     bend: Option<(usize, usize)>,
+    /// Copied fret numbers: (string, note with its tick from the first one).
+    clip: Vec<(usize, EditNote)>,
+    /// Right click: the tools menu (position, string, tick) / the fret menu.
+    tool_menu: Option<(Pos2, usize, u32)>,
+    fret_menu: Option<Pos2>,
+    /// Bond tool: a frame dragged from here.
+    band: Option<Pos2>,
+    /// The drag copies (Ctrl) and may change string (Ctrl+Alt).
+    drag_copy: Option<bool>,
 }
 
 /// The chord window (GtrAr 460 × 416): a chord file (lo.chd, hi1.chd,
@@ -81,11 +137,15 @@ pub enum GtrAction {
     Edited,
     Grouping,
     Status(String),
+    /// The tool menu's Key/Time Signature Settings at a tick.
+    KeyTime(u32),
+    /// The tool menu's Properties: the block of string track `.0` at tick `.1`.
+    Properties(usize, u32),
 }
 
 impl GtrWin {
     pub fn new(group: Group) -> Self {
-        GtrWin { group, tool: Tool::Arrow, grid: 2, len: 240, vel: 100, ppt: 0.12, t0: 0.0, sel: Vec::new(), drag: None, fret_dlg: None, vel_drag: false, cursor: 0, chord: None, staff: None, bend: None }
+        GtrWin { group, tool: Tool::Arrow, grid: 2, len: 240, vel: 100, ppt: 0.12, t0: 0.0, sel: Vec::new(), drag: None, fret_dlg: None, vel_drag: false, cursor: 0, chord: None, staff: None, bend: None, clip: Vec::new(), tool_menu: None, fret_menu: None, band: None, drag_copy: None }
     }
 
     fn open(&self, s: usize) -> u8 {
@@ -101,7 +161,7 @@ impl GtrWin {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(self.group.name()).strong());
             ui.separator();
-            for (t, name) in [(Tool::Arrow, "Arrow"), (Tool::Pencil, "Pencil"), (Tool::Eraser, "Eraser")] {
+            for (t, name) in TOOLS {
                 if ui.selectable_label(self.tool == t, name).clicked() {
                     self.tool = t;
                 }
@@ -145,7 +205,7 @@ impl GtrWin {
         let line_gap = 16.0;
         // the staff section above the tablature (GtrAr.hlp: display only)
         let half = 4.0_f32;
-        let lines = match self.staff.map(|i| i.clef) {
+        let lines = match self.staff.as_ref().map(|i| i.clef) {
             Some(crate::staff::Clef::Bass) => crate::staff::BASS_LINES,
             _ => crate::staff::TREBLE_LINES,
         };
@@ -172,13 +232,15 @@ impl GtrWin {
         let y_of = |s: usize| tab_top + s as f32 * line_gap;
         p.rect_filled(r, 0.0, Color32::WHITE);
         // ruler, bars (blue) and grid (grey)
-        let bar = ppqn * 4;
+        // the song's measures (time signature changes)
+        let tm = xgworks_core::listev::TimeMap::new(tracks, ppqn as u16);
         let t_end = t_of(r.right());
-        let mut b = (self.t0 as u32 / bar) * bar;
+        let mut b = tm.bar_floor(self.t0 as u32);
         while b <= t_end {
+            let bar = tm.bar_len(b).max(1);
             let x = x_of(b);
             if x >= x0 {
-                p.text(pos2(x + 2.0, r.top() + 2.0), egui::Align2::LEFT_TOP, format!("{}", b / bar + 1), egui::FontId::proportional(11.0), Color32::BLACK);
+                p.text(pos2(x + 2.0, r.top() + 2.0), egui::Align2::LEFT_TOP, format!("{}", tm.to_mbc(b).0), egui::FontId::proportional(11.0), Color32::BLACK);
                 p.vline(x, tab_top..=tab_top + tab_h, Stroke::new(1.0_f32, Color32::from_rgb(0, 0, 200)));
             }
             let mut g = b + grid;
@@ -192,10 +254,10 @@ impl GtrWin {
             b += bar;
         }
         // the staff: every string's notes together, the selection red
-        if let Some(info) = self.staff {
+        if let Some(info) = &self.staff {
             let y_step = move |st: i32| staff_top + (hi_step - st) as f32 * half;
-            let v = crate::staff::View { x_of: &x_of, y_step: &y_step, half, left: r.left(), right: r.right(), gx0: x0, ppqn };
-            info.draw_staff(&p, &v);
+            let v = crate::staff::View { x_of: &x_of, y_step: &y_step, half, left: r.left(), right: r.right(), gx0: x0, ppqn, gaps: &[] };
+            info.at(t0v as u32).draw_staff(&p, &v);
             info.draw_bars(&p, &v, t0v as u32, t_end);
             let mut all: Vec<EditNote> = Vec::new();
             let mut red: Vec<bool> = Vec::new();
@@ -305,6 +367,18 @@ impl GtrWin {
                     (Tool::Pencil, None) => {
                         self.fret_dlg = Some(FretDlg { string: string_at(pt.y), tick: snap(t_of(pt.x)), note: None });
                     }
+                    (Tool::Bond, Some((s, i))) => {
+                        let ti = self.group.strings[s].0;
+                        let mut notes = tracks[ti].notes.clone();
+                        if bond_next(&mut notes, i) {
+                            before("Bond", tracks);
+                            tracks[ti].notes = notes;
+                            self.sel.clear();
+                            out.push(GtrAction::Edited);
+                        } else {
+                            out.push(GtrAction::Status("No later note of this fret on the string to join.".into()));
+                        }
+                    }
                     (_, Some(h)) => {
                         if mods.ctrl || mods.command {
                             match self.sel.iter().position(|&x| x == h) {
@@ -343,8 +417,18 @@ impl GtrWin {
                     if !self.sel.contains(&h) {
                         self.sel = vec![h];
                     }
-                    before("Move Event", tracks);
-                    let orig = self.sel.iter().filter_map(|&(s, i)| tracks.get(self.group.strings[s].0).and_then(|t| t.notes.get(i)).map(|n| ((s, i), n.tick, s))).collect();
+                    let copy = mods.ctrl || mods.command;
+                    before(if copy { "Copy Event" } else { "Move Event" }, tracks);
+                    let orig: Vec<(Sel, u32, usize)> = self.sel.iter().filter_map(|&(s, i)| tracks.get(self.group.strings[s].0).and_then(|t| t.notes.get(i)).map(|n| ((s, i), n.tick, s))).collect();
+                    if copy {
+                        // the copies stay where the notes were (appended: the indices hold)
+                        for &((s, i), _, _) in &orig {
+                            let ti = self.group.strings[s].0;
+                            let n = tracks[ti].notes[i].clone();
+                            tracks[ti].notes.push(n);
+                        }
+                    }
+                    self.drag_copy = copy.then_some(mods.alt);
                     self.drag = Some((pt, orig));
                 }
             }
@@ -365,11 +449,76 @@ impl GtrWin {
             }
             if resp.drag_stopped() {
                 let ds = ((pt.y - from.y) / line_gap).round() as i64;
-                if ds != 0 {
+                // a plain drag moves to another string, a Ctrl copy only with Alt
+                if ds != 0 && self.drag_copy.unwrap_or(true) {
                     self.move_strings(tracks, ds);
+                }
+                if self.drag_copy.take().is_some() {
+                    self.resort(tracks);
                 }
                 self.drag = None;
                 out.push(GtrAction::Edited);
+            }
+        }
+        // Bond: a frame joins each pitch's notes in it, string by string
+        if resp.drag_started() && self.tool == Tool::Bond && !self.vel_drag {
+            self.band = ui.input(|i| i.pointer.press_origin()).filter(|&p| in_tab(p));
+        }
+        if let (Some(a), Some(pt)) = (self.band, resp.interact_pointer_pos()) {
+            let fr = Rect::from_two_pos(a, pt);
+            p.rect_stroke(fr, 0.0, Stroke::new(1.0_f32, Color32::from_gray(80)));
+            if resp.drag_stopped() {
+                self.band = None;
+                let mut per: Vec<Vec<usize>> = vec![Vec::new(); n_str];
+                for &((s, i), br) in &hits {
+                    if fr.intersects(br) {
+                        per[s].push(i);
+                    }
+                }
+                if per.iter().any(|v| v.len() > 1) {
+                    before("Bond", tracks);
+                    let mut joined = 0;
+                    for (s, idx) in per.iter().enumerate() {
+                        joined += bond_all(&mut tracks[self.group.strings[s].0].notes, idx);
+                    }
+                    self.sel.clear();
+                    out.push(GtrAction::Edited);
+                    out.push(GtrAction::Status(format!("Bond: {joined} note(s) joined.")));
+                }
+            }
+        }
+        // right click: the fret number's menu, else the tools menu
+        if resp.secondary_clicked() {
+            if let Some(pt) = resp.interact_pointer_pos().filter(|&p| in_tab(p)) {
+                match hit(pt) {
+                    Some(h) => {
+                        if !self.sel.contains(&h) {
+                            self.sel = vec![h];
+                        }
+                        self.fret_menu = Some(pt);
+                        self.tool_menu = None;
+                    }
+                    None => {
+                        self.tool_menu = Some((pt, string_at(pt.y), snap(t_of(pt.x))));
+                        self.fret_menu = None;
+                    }
+                }
+            }
+        }
+        self.popups(ui.ctx(), tracks, &mut out, before);
+        // Ctrl+C / X / V
+        if !ui.ctx().wants_keyboard_input() && resp.hovered() {
+            let ek = crate::clip::edit_keys(ui.ctx());
+            if (ek.copy || ek.cut) && !self.sel.is_empty() {
+                self.copy_sel(tracks);
+                if ek.cut {
+                    before("Cut", tracks);
+                    self.delete_sel(tracks);
+                    out.push(GtrAction::Edited);
+                }
+            }
+            if ek.paste {
+                self.paste(tracks, &mut out, before);
             }
         }
         // ---- keys
@@ -377,14 +526,7 @@ impl GtrWin {
             let (del, up, dn, l, rt) = ui.input(|i| (i.key_pressed(egui::Key::Delete), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
             if del {
                 before("Delete Event", tracks);
-                let mut sel = std::mem::take(&mut self.sel);
-                sel.sort_by(|a, b| b.cmp(a));
-                for (s, i) in sel {
-                    let ti = self.group.strings[s].0;
-                    if i < tracks[ti].notes.len() {
-                        tracks[ti].notes.remove(i);
-                    }
-                }
+                self.delete_sel(tracks);
                 out.push(GtrAction::Edited);
             } else if up || dn {
                 before("Move Event", tracks);
@@ -550,6 +692,115 @@ impl GtrWin {
             }
         }
         self.bend = open.then_some((tech, file));
+    }
+
+    fn delete_sel(&mut self, tracks: &mut [EditTrack]) {
+        let mut sel = std::mem::take(&mut self.sel);
+        sel.sort_by(|a, b| b.cmp(a));
+        for (s, i) in sel {
+            let ti = self.group.strings[s].0;
+            if i < tracks[ti].notes.len() {
+                tracks[ti].notes.remove(i);
+            }
+        }
+    }
+
+    /// The selected fret numbers to the window's clipboard (each keeps its string).
+    fn copy_sel(&mut self, tracks: &[EditTrack]) {
+        let notes: Vec<(usize, EditNote)> = self.sel.iter().filter_map(|&(s, i)| tracks.get(self.group.strings[s].0).and_then(|t| t.notes.get(i)).map(|n| (s, n.clone()))).collect();
+        let t0 = notes.iter().map(|n| n.1.tick).min().unwrap_or(0);
+        self.clip = notes.into_iter().map(|(s, mut n)| { n.tick -= t0; (s, n) }).collect();
+    }
+
+    /// Paste at the green cursor, each note on the string it was copied from
+    /// (GtrAr.hlp: only to the same string); the pasted notes selected.
+    fn paste(&mut self, tracks: &mut [EditTrack], out: &mut Vec<GtrAction>, before: &mut dyn FnMut(&'static str, &[EditTrack])) {
+        if self.clip.is_empty() {
+            return;
+        }
+        before("Paste", tracks);
+        self.sel.clear();
+        for (s, n) in self.clip.clone() {
+            let Some(&(ti, _)) = self.group.strings.get(s) else { continue };
+            tracks[ti].notes.push(EditNote { tick: self.cursor + n.tick, ..n });
+            self.sel.push((s, tracks[ti].notes.len() - 1));
+        }
+        self.resort(tracks);
+        out.push(GtrAction::Edited);
+    }
+
+    /// The strings' notes in time order again, the selection kept.
+    fn resort(&mut self, tracks: &mut [EditTrack]) {
+        let picked: Vec<(usize, EditNote)> = self.sel.iter().filter_map(|&(s, i)| tracks.get(self.group.strings[s].0).and_then(|t| t.notes.get(i)).map(|n| (s, n.clone()))).collect();
+        let sel_idx = std::mem::take(&mut self.sel);
+        for &(ti, _) in &self.group.strings {
+            if let Some(t) = tracks.get_mut(ti) {
+                t.notes.sort_by_key(|x| x.tick);
+            }
+        }
+        // the same note may be there twice (a copy): take each index once
+        for (s, n) in picked {
+            let ti = self.group.strings[s].0;
+            let found = tracks[ti].notes.iter().enumerate().rev().find(|(k, x)| (x.tick, x.pitch, x.dur, x.vel) == (n.tick, n.pitch, n.dur, n.vel) && !self.sel.contains(&(s, *k))).map(|(k, _)| k);
+            if let Some(k) = found {
+                self.sel.push((s, k));
+            }
+        }
+        let _ = sel_idx;
+    }
+
+    /// The right-click menus: the tools (GtrAr.hlp "ツールのポップアップメニュー")
+    /// and a fret number's ("フレット番号のポップアップメニュー": Copy).
+    fn popups(&mut self, ctx: &egui::Context, tracks: &mut [EditTrack], out: &mut Vec<GtrAction>, before: &mut dyn FnMut(&'static str, &[EditTrack])) {
+        if let Some((at, string, tick)) = self.tool_menu {
+            let mut close = false;
+            let r = egui::Area::new(egui::Id::new("gtr_tool_menu")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(190.0);
+                    for (t, name) in TOOLS {
+                        if ui.radio(self.tool == t, name).clicked() {
+                            self.tool = t;
+                            close = true;
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Key/Time Signature Settings…").clicked() {
+                        out.push(GtrAction::KeyTime(tick));
+                        close = true;
+                    }
+                    if ui.add_enabled(!self.clip.is_empty(), egui::Button::new("Paste")).on_hover_text("At the green cursor (click an empty place to move it)").clicked() {
+                        self.paste(tracks, out, before);
+                        close = true;
+                    }
+                    ui.separator();
+                    if ui.button("Properties…").on_hover_text("The block of this string's track").clicked() {
+                        if let Some(&(ti, _)) = self.group.strings.get(string) {
+                            out.push(GtrAction::Properties(ti, tick));
+                        }
+                        close = true;
+                    }
+                });
+            });
+            if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (ctx.input(|i| i.pointer.primary_clicked()) && !r.response.contains_pointer()) {
+                self.tool_menu = None;
+            }
+        }
+        if let Some(at) = self.fret_menu {
+            let mut close = false;
+            let r = egui::Area::new(egui::Id::new("gtr_fret_menu")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(120.0);
+                    if ui.button("Copy").clicked() {
+                        self.copy_sel(tracks);
+                        out.push(GtrAction::Status(format!("{} note(s) copied.", self.clip.len())));
+                        close = true;
+                    }
+                });
+            });
+            if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (ctx.input(|i| i.pointer.primary_clicked()) && !r.response.contains_pointer()) {
+                self.fret_menu = None;
+            }
+        }
     }
 
     /// Move the selected notes `ds` strings (the pitch stays, the fret follows).
@@ -744,5 +995,29 @@ impl GroupDlg {
             Some((b, _)) => b,
             None => self.tuning >= gtrtab::FIRST_BASS && self.tuning < gtrtab::TUNINGS.len(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bond_all, bond_next};
+    use xgworks_core::EditNote;
+
+    fn n(tick: u32, dur: u32, pitch: u8) -> EditNote {
+        EditNote { tick, dur, pitch, vel: 100 }
+    }
+
+    #[test]
+    fn bond_joins_the_same_fret() {
+        // a click: the next note of the pitch, the gap filled, another fret skipped
+        let mut v = vec![n(0, 240, 52), n(240, 240, 55), n(960, 480, 52)];
+        assert!(bond_next(&mut v, 0));
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].tick, v[0].dur), (0, 1440));
+        assert!(!bond_next(&mut v, 1));
+        // a frame: each pitch's notes in it into its first
+        let mut v = vec![n(0, 120, 52), n(240, 120, 55), n(480, 120, 52), n(720, 120, 55), n(960, 120, 52)];
+        assert_eq!(bond_all(&mut v, &[0, 1, 2, 3]), 2);
+        assert_eq!(v.iter().map(|x| (x.tick, x.dur, x.pitch)).collect::<Vec<_>>(), vec![(0, 600, 52), (240, 600, 55), (960, 120, 52)]);
     }
 }

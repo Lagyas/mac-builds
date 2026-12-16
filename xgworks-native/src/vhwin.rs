@@ -231,7 +231,7 @@ impl App {
         let counts = [chord_rows(&self.edit, &tm, 0, st.ch).len(), chord_rows(&self.edit, &tm, 1, st.ch).len()];
         let mut act: Option<VhAct> = None;
         let mut locate: Option<u32> = None;
-        let open = sub_window(ctx, "vh", "Vocal Harmony (PSR-SX900)", [900.0, 560.0], |ui| {
+        let open = super::doc_window(ctx, "vh", "Vocal Harmony (PSR-SX900)", [900.0, 560.0], |ui| {
             // ---- top row: the harmony channel and its check
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Harmony channel").strong());

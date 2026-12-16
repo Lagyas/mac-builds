@@ -768,7 +768,7 @@ pub fn split_track(tracks: &mut [EditTrack], src: usize, strings: &[(usize, u8, 
         if t.name.is_empty() {
             t.name = format!("{name} {}", s + 1);
         }
-        t.blocks = vec![EditBlock { name: name.clone(), start, end: end.max(start + 1), raw: Vec::new() }];
+        t.blocks = vec![EditBlock { name: name.clone(), start, end: end.max(start + 1), raw: Vec::new(), uid: 0, link: None }];
     }
     set_group(tracks, strings, bass, letter);
     let (solo, _) = (tracks[src].solo(), ());
@@ -901,6 +901,97 @@ pub fn apply_bend(t: &mut EditTrack, notes: &[usize], curve: &[(u32, i16)], rang
     n
 }
 
+/// The pitch bend window's adjustments of a template (PitchBend.hlp):
+/// horizontal offset (clocks), horizontal scale (%) between the blue (`a`)
+/// and red (`b`) lines (clocks from the template start), vertical scale (%)
+/// and offset (bend value).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BendAdjust {
+    pub off_t: i32,
+    pub scale_t: u32,
+    pub a: u32,
+    pub b: u32,
+    pub scale_v: u32,
+    pub off_v: i32,
+}
+
+impl Default for BendAdjust {
+    fn default() -> Self {
+        BendAdjust { off_t: 0, scale_t: 100, a: 0, b: 0, scale_v: 100, off_v: 0 }
+    }
+}
+
+/// The template with the window's adjustments: (clocks from the note start,
+/// may be < 0 with a negative offset; value).
+pub fn adjust_bend(curve: &[(u32, i16)], adj: &BendAdjust) -> Vec<(i64, i16)> {
+    let (a, b) = (adj.a.min(adj.b) as f64, adj.a.max(adj.b) as f64);
+    let k = adj.scale_t.max(1) as f64 / 100.0;
+    curve
+        .iter()
+        .map(|&(t, v)| {
+            let t = t as f64;
+            let t2 = if t <= a { t } else if t <= b { a + (t - a) * k } else { t + (b - a) * (k - 1.0) };
+            let v2 = (v as f64 * adj.scale_v as f64 / 100.0 + adj.off_v as f64).round().clamp(-8192.0, 8191.0) as i16;
+            (t2.round() as i64 + adj.off_t as i64, v2)
+        })
+        .collect()
+}
+
+/// The pitch bend window's Insert on note `i` of `t`: the range (RPN 0) and
+/// the adjusted curve from the note's start, cut at its end, then back to
+/// the centre. `join` (結合): the next note is joined to this one first (one
+/// note up to the next one's end). `add` (加算): the curve is added to the
+/// bends already there, else they are replaced. Returns the note's index.
+pub fn insert_bend(t: &mut EditTrack, i: usize, curve: &[(i64, i16)], range: u8, add: bool, join: bool) -> Option<usize> {
+    use crate::Event;
+    let ch = t.channel & 0x0F;
+    let note = t.notes.get(i)?.clone();
+    let mut end = note.tick + note.dur;
+    let mut idx = i;
+    if join {
+        if let Some(j) = (0..t.notes.len()).filter(|&j| j != i && t.notes[j].tick > note.tick).min_by_key(|&j| t.notes[j].tick) {
+            end = end.max(t.notes[j].tick + t.notes[j].dur);
+            t.notes.remove(j);
+            if j < idx {
+                idx -= 1;
+            }
+            t.notes[idx].dur = end - note.tick;
+        }
+    }
+    let start = note.tick;
+    let is_pb = |e: &Event| matches!(e, Event::Chan { data, .. } if data.len() == 3 && data[0] == 0xE0 | ch);
+    let pb_val = |e: &Event| match e {
+        Event::Chan { data, .. } => (data[1] as i32 | (data[2] as i32) << 7) - 8192,
+        _ => 0,
+    };
+    // the bends already there: value in force at a tick
+    let mut old: Vec<(u32, i32)> = t.others.iter().filter(|e| is_pb(e)).map(|e| (e.t(), pb_val(e))).collect();
+    old.sort_by_key(|x| x.0);
+    let old_at = |tick: u32| old.iter().take_while(|x| x.0 <= tick).last().map_or(0, |x| x.1);
+    let tpl: Vec<(u32, i32)> = curve.iter().map(|&(dt, v)| ((start as i64 + dt).max(start as i64) as u32, v as i32)).filter(|x| x.0 < end).collect();
+    let tpl_at = |tick: u32| tpl.iter().take_while(|x| x.0 <= tick).last().map_or(0, |x| x.1);
+    let mut times: Vec<u32> = tpl.iter().map(|x| x.0).collect();
+    if add {
+        times.extend(old.iter().map(|x| x.0).filter(|&x| x >= start && x < end));
+    }
+    times.sort();
+    times.dedup();
+    let after = if add { old_at(end) } else { 0 };
+    let pbv = |tick: u32, v: i32| {
+        let u = (v + 8192).clamp(0, 16383) as u16;
+        Event::Chan { t: tick, data: vec![0xE0 | ch, (u & 0x7F) as u8, (u >> 7) as u8] }
+    };
+    let mut new: Vec<Event> = times.iter().map(|&x| pbv(x, tpl_at(x) + if add { old_at(x) } else { 0 })).collect();
+    new.push(pbv(end, after));
+    t.others.retain(|e| !(is_pb(e) && e.t() >= start && e.t() <= end));
+    let cc = |tick: u32, c: u8, v: u8| Event::Chan { t: tick, data: vec![0xB0 | ch, c, v] };
+    let at = start.saturating_sub(3);
+    t.others.extend([cc(at, 101, 0), cc(at, 100, 0), cc(at, 6, range), cc(at, 38, 0), cc(at, 101, 127), cc(at, 100, 127)]);
+    t.others.extend(new);
+    t.others.sort_by_key(|e| e.t());
+    Some(idx)
+}
+
 #[cfg(test)]
 mod bend_tests {
     use super::*;
@@ -922,5 +1013,37 @@ mod bend_tests {
         assert_eq!(pbs.len(), 4); // 3 inside the note, the reset at its end
         assert_eq!(pbs.last().unwrap(), &(720, vec![0xE2, 0, 64]));
         assert!(t.others.iter().any(|e| matches!(e, Event::Chan { data, .. } if data == &vec![0xB2, 6, 12])));
+    }
+
+    #[test]
+    fn window_adjust_join_add() {
+        let curve = [(0u32, 0i16), (100, 1000), (200, 2000)];
+        let adj = BendAdjust { off_t: 10, scale_t: 200, a: 100, b: 200, scale_v: 50, off_v: 100, };
+        assert_eq!(adjust_bend(&curve, &adj), vec![(10, 100), (110, 600), (310, 1100)]);
+        let mk = || EditTrack {
+            channel: 0,
+            notes: vec![EditNote { tick: 0, dur: 240, pitch: 60, vel: 90 }, EditNote { tick: 240, dur: 240, pitch: 62, vel: 90 }],
+            others: vec![Event::Chan { t: 0, data: vec![0xE0, 0, 0x50] }],
+            ..Default::default()
+        };
+        let c = adjust_bend(&curve, &BendAdjust::default());
+        let pbs = |t: &EditTrack| -> Vec<(u32, i32)> { t.others.iter().filter_map(|e| match e {
+            Event::Chan { t, data } if data[0] == 0xE0 => Some((*t, (data[1] as i32 | (data[2] as i32) << 7) - 8192)),
+            _ => None,
+        }).collect() };
+        // replace: the old bend at 0 goes, curve cut at the note end, centre after
+        let mut t = mk();
+        assert_eq!(insert_bend(&mut t, 0, &c, 2, false, false), Some(0));
+        assert_eq!(pbs(&t), vec![(0, 0), (100, 1000), (200, 2000), (240, 0)]);
+        // add: on top of the old 2048
+        let mut t = mk();
+        insert_bend(&mut t, 0, &c, 2, true, false);
+        assert_eq!(pbs(&t), vec![(0, 2048), (100, 3048), (200, 4048), (240, 2048)]);
+        // join: one note to 480, the whole curve fits
+        let mut t = mk();
+        insert_bend(&mut t, 0, &c, 2, false, true);
+        assert_eq!(t.notes.len(), 1);
+        assert_eq!(t.notes[0].dur, 480);
+        assert_eq!(pbs(&t).last(), Some(&(480, 0)));
     }
 }

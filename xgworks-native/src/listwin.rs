@@ -67,6 +67,14 @@ pub struct ListCtx<'a> {
 pub enum ListOut {
     /// MIDI to send through the output of `track`.
     Send(usize, Vec<u8>),
+    /// Realize Block: the link block (track, block) becomes a real block.
+    Realize(usize, usize),
+    /// Show Link Source: open a List window of the link's real block.
+    LinkSource(usize, usize),
+    /// Track Solo (true) / Mute (false) of a track (Alt+S / Alt+M).
+    Flag(usize, bool),
+    /// Move Location (Ctrl+L): the song position to this tick.
+    Locate(u32),
 }
 
 struct InsertDlg {
@@ -96,6 +104,9 @@ pub struct ListState {
     hidden: [bool; 9],
     mono: bool,
     poly: bool,
+    /// Setup ▸ Cursor Monitor: true = sound the line the ↓ key leaves
+    /// (Monitor Before Moving Cursor), false = the line it reaches (After).
+    mon_before: bool,
     insert: Option<InsertDlg>,
     paste_at: Option<[u32; 3]>,
     /// Events the Paste dialog inserts instead of the clipboard (a drop).
@@ -158,6 +169,7 @@ impl ListState {
             hidden: [false; 9],
             mono: true,
             poly: false,
+            mon_before: false,
             insert: None,
             paste_at: None,
             paste_src: None,
@@ -190,6 +202,14 @@ impl ListState {
 
     fn target_span(&self) -> Option<Span> {
         self.spans.get(self.target).copied()
+    }
+
+    /// The edit target when it is a link block: (track, block).
+    fn target_link(&self, tracks: &[EditTrack]) -> Option<(usize, usize)> {
+        let s = self.target_span()?;
+        let b = s.block?;
+        tracks.get(s.track)?.blocks.get(b)?.link.as_ref()?;
+        Some((s.track, b))
     }
 
     fn in_target(&self, tracks: &[EditTrack], r: &Row) -> bool {
@@ -641,7 +661,48 @@ impl ListState {
                 cmd = item(ui, l, "", c).or(cmd);
             }
             ui.separator();
-            cmd = item(ui, "Make Edit Target", "", Cmd::Target).or(cmd);
+            cmd = item(ui, "Make Edit Target", "Alt+F5", Cmd::Target).or(cmd);
+            ui.separator();
+            cmd = item(ui, "Track Solo", "Alt+S", Cmd::Solo).or(cmd);
+            cmd = item(ui, "Track Mute", "Alt+M", Cmd::Mute).or(cmd);
+            cmd = item(ui, "Move Location", "Ctrl+L", Cmd::Locate).or(cmd);
+            // the List window's own items (Menu.hlp): for a link block
+            if !self.master {
+                ui.separator();
+                let link = self.target_link(tracks).is_some();
+                if ui.add_enabled(link, egui::Button::new("Realize Block")).on_hover_text("The link block becomes a real block with its own data").clicked() {
+                    cmd = Some(Cmd::Realize);
+                    ui.close_menu();
+                }
+                if ui.add_enabled(link, egui::Button::new("Show Link Source")).on_hover_text("Open the List window of the link's real block").clicked() {
+                    cmd = Some(Cmd::LinkSource);
+                    ui.close_menu();
+                }
+            }
+            // Setup ▸ Note Monitor / Cursor Monitor (Menu.hlp)
+            ui.separator();
+            ui.menu_button("Note Monitor", |ui| {
+                if ui.radio(self.mono, "Mono").clicked() {
+                    self.mono = !self.mono;
+                    self.poly &= !self.mono;
+                    ui.close_menu();
+                }
+                if ui.radio(self.poly, "Poly").clicked() {
+                    self.poly = !self.poly;
+                    self.mono &= !self.poly;
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("Cursor Monitor", |ui| {
+                if ui.radio(self.mon_before, "Monitor Before Moving Cursor").on_hover_text("↓ sounds the note the cursor line leaves").clicked() {
+                    self.mon_before = true;
+                    ui.close_menu();
+                }
+                if ui.radio(!self.mon_before, "Monitor After Moving Cursor").on_hover_text("↓ sounds the note the cursor line reaches").clicked() {
+                    self.mon_before = false;
+                    ui.close_menu();
+                }
+            });
         });
 
         // ---- keys ----
@@ -694,8 +755,11 @@ impl ListState {
                             self.anchor = Some(i);
                         }
                         if i != self.cursor {
+                            // List.hlp: with ↓ the note can sound just before the
+                            // cursor moves (the line it leaves) or just after
+                            let s = if key == ArrowDown && self.mon_before { self.cursor } else { i };
                             self.cursor = i;
-                            sound.push(i);
+                            sound.push(s);
                         }
                     }
                     ArrowLeft | ArrowRight | Tab => {
@@ -726,6 +790,14 @@ impl ListState {
                     Insert => cmd = Some(if m.shift { Cmd::DupSame } else if m.command { Cmd::Rest } else { Cmd::Dup }),
                     F if m.command => cmd = Some(Cmd::Measure(1)),
                     B if m.command => cmd = Some(Cmd::Measure(-1)),
+                    // Menu.hlp: Alt+F1 / F2 / F3 select, Alt+F5 Make Edit Target
+                    F1 if m.alt => cmd = Some(Cmd::Same),
+                    F2 if m.alt => cmd = Some(Cmd::Similar),
+                    F3 if m.alt => cmd = Some(Cmd::Invert),
+                    F5 if m.alt => cmd = Some(Cmd::Target),
+                    S if m.alt && !m.command => cmd = Some(Cmd::Solo),
+                    M if m.alt && !m.command => cmd = Some(Cmd::Mute),
+                    L if m.command => cmd = Some(Cmd::Locate),
                     _ => {}
                 }
             }
@@ -736,8 +808,24 @@ impl ListState {
                 self.first = self.cursor + 1 - fit;
             }
         }
-        if let Some(c) = cmd {
-            self.command(c, tracks, &mut rows, &tm, cx, &mut edited, ui.ctx());
+        match cmd {
+            Some(c @ (Cmd::Realize | Cmd::LinkSource)) => {
+                if let Some((t, b)) = self.target_link(tracks) {
+                    out.push(if c == Cmd::Realize { ListOut::Realize(t, b) } else { ListOut::LinkSource(t, b) });
+                }
+            }
+            Some(c @ (Cmd::Solo | Cmd::Mute)) => {
+                if let Some(s) = self.target_span() {
+                    out.push(ListOut::Flag(s.track, c == Cmd::Solo));
+                }
+            }
+            Some(Cmd::Locate) => {
+                if let Some(r) = rows.get(self.cursor) {
+                    out.push(ListOut::Locate(r.tick));
+                }
+            }
+            Some(c) => self.command(c, tracks, &mut rows, &tm, cx, &mut edited, ui.ctx()),
+            None => {}
         }
 
         // ---- monitor ----
@@ -926,6 +1014,7 @@ impl ListState {
                     }
                 }
             }
+            Cmd::Realize | Cmd::LinkSource | Cmd::Solo | Cmd::Mute | Cmd::Locate => {}
             Cmd::Undo | Cmd::Redo => self.undo_req = Some(c == Cmd::Undo),
             Cmd::Dup | Cmd::DupSame => {
                 let Some(r) = rows.get(self.cursor).copied() else { return };
@@ -1235,6 +1324,11 @@ enum Cmd {
     Same,
     Similar,
     Target,
+    Realize,
+    LinkSource,
+    Solo,
+    Mute,
+    Locate,
     Undo,
     Redo,
     Dup,

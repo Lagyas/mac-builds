@@ -4653,7 +4653,7 @@ version = "0.1.0"
 
 [[package]]
 name = "xgworks-native"
-version = "0.46.0"
+version = "0.72.0"
 dependencies = [
  "cpal",
  "eframe",
@@ -4669,7 +4669,7 @@ dependencies = [
 
 [[package]]
 name = "xgworks-web"
-version = "0.46.0"
+version = "0.72.0"
 dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",

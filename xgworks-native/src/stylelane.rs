@@ -66,27 +66,6 @@ pub enum StyleMenu {
     Create(u32, Option<u32>),
 }
 
-fn bar_floor(tm: &TimeMap, t: u32) -> u32 {
-    let (m, _, _) = tm.to_mbc(t);
-    tm.from_mbc(m, 1, 0)
-}
-
-fn bar_round(tm: &TimeMap, t: u32) -> u32 {
-    let a = bar_floor(tm, t);
-    let b = tm.from_mbc(tm.to_mbc(t).0 + 1, 1, 0);
-    if t - a < b - t { a } else { b }
-}
-
-fn next_bar(tm: &TimeMap, t: u32) -> u32 {
-    tm.from_mbc(tm.to_mbc(t).0 + 1, 1, 0)
-}
-
-/// Shift a tick by whole bars.
-fn shift_bars(tm: &TimeMap, t: u32, bars: i64) -> u32 {
-    let (m, b, c) = tm.to_mbc(t);
-    tm.from_mbc((m as i64 + bars).max(1) as u32, b, c)
-}
-
 impl App {
     /// The track holding the song's style blocks (the master track).
     fn style_host(&self) -> Option<usize> {
@@ -199,7 +178,7 @@ impl App {
                         }
                         StyleMenu::Block(i)
                     }
-                    None => StyleMenu::Empty(bar_floor(&tm, tick_of(p.x))),
+                    None => StyleMenu::Empty(tm.bar_floor(tick_of(p.x))),
                 });
             }
         }
@@ -214,7 +193,7 @@ impl App {
                 match (self.tv_tool, at) {
                     (TvTool::Eraser, Some(i)) => self.style_delete(vec![i], "Delete Style Block"),
                     (TvTool::Scissors, Some(i)) => {
-                        let cut = bar_round(&tm, tick_of(p.x));
+                        let cut = tm.bar_round(tick_of(p.x));
                         self.tv_snapshot("Divide Style Block");
                         if let Some(b) = self.styles_mut().and_then(|v| v[i].split(cut)) {
                             if let Some(v) = self.styles_mut() {
@@ -239,7 +218,7 @@ impl App {
                         Some(_) => {}
                     },
                     (TvTool::Pencil, None) => {
-                        let t = bar_floor(&tm, tick_of(p.x));
+                        let t = tm.bar_floor(tick_of(p.x));
                         self.style_menu_at = p;
                         self.style_menu_new = true;
                 self.style_menu = Some(StyleMenu::Create(t, None));
@@ -263,7 +242,7 @@ impl App {
                     }
                     (_, None) => {
                         self.style_sel.clear();
-                        self.style_paste = Some(bar_floor(&tm, tick_of(p.x)));
+                        self.style_paste = Some(tm.bar_floor(tick_of(p.x)));
                         // one paste line at a time
                         self.paste_line = None;
                         self.blk_sel.clear();
@@ -302,7 +281,7 @@ impl App {
                         let bars = tm.to_mbc(t).0 as i64 - tm.to_mbc(from).0 as i64;
                         let first = orig.iter().map(|o| o.1).min().unwrap_or(0);
                         let bars = bars.max(1 - tm.to_mbc(first).0 as i64);
-                        let moved: Vec<(usize, u32, u32)> = orig.iter().map(|&(k, s, e)| (k, shift_bars(&tm, s, bars), shift_bars(&tm, e, bars))).collect();
+                        let moved: Vec<(usize, u32, u32)> = orig.iter().map(|&(k, s, e)| (k, tm.shift_bars(s, bars), tm.shift_bars(e, bars))).collect();
                         if let Some(v) = self.styles_mut() {
                             for (k, s, e) in moved {
                                 v[k].start = s;
@@ -312,7 +291,7 @@ impl App {
                     }
                     StyleDrag::Resize { i, .. } => {
                         let start = self.styles()[i].start;
-                        let end = next_bar(&tm, t).max(next_bar(&tm, start));
+                        let end = tm.next_bar(t).max(tm.next_bar(start));
                         if let Some(v) = self.styles_mut() {
                             v[i].end = end;
                         }
@@ -328,7 +307,7 @@ impl App {
                 sp.rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, Color32::WHITE));
             }
             Some(StyleDrag::Create { from, cur }) => {
-                let (a, b) = (bar_floor(&tm, *from.min(cur)), next_bar(&tm, *from.max(cur)));
+                let (a, b) = (tm.bar_floor(*from.min(cur)), tm.next_bar(*from.max(cur)));
                 let r = egui::Rect::from_min_max(egui::pos2(x_of(a), lane.top() + 2.0), egui::pos2(x_of(b), lane.bottom() - 2.0));
                 sp.rect_stroke(r, 0.0, egui::Stroke::new(1.0_f32, Color32::WHITE));
             }
@@ -345,7 +324,7 @@ impl App {
                     self.style_sel = rects.iter().enumerate().filter(|(_, b)| b.intersects(r)).map(|(k, _)| k).collect();
                 }
                 Some(StyleDrag::Create { from, cur }) => {
-                    let (a, b) = (bar_floor(&tm, from.min(cur)), next_bar(&tm, from.max(cur)));
+                    let (a, b) = (tm.bar_floor(from.min(cur)), tm.next_bar(from.max(cur)));
                     self.style_menu_at = ui.input(|i| i.pointer.interact_pos()).unwrap_or(lane.center());
                     self.style_menu_new = true;
                 self.style_menu = Some(StyleMenu::Create(a, Some(b)));
@@ -447,6 +426,87 @@ impl App {
             }
         }
         true
+    }
+
+    /// Repeat Style Block: the blocks starting in [s, e) copied to `a`,
+    /// `count` times one after another (each keeps its length within e − s).
+    pub(super) fn style_repeat(&mut self, s: u32, e: u32, a: u32, count: u32) -> usize {
+        let src: Vec<StyleBlock> = self.styles().iter().filter(|b| b.start >= s && b.start < e).cloned().collect();
+        if src.is_empty() {
+            return 0;
+        }
+        self.tv_snapshot("Repeat Style Block");
+        let Some(v) = self.styles_mut() else { return 0 };
+        let base = v.len();
+        for k in 0..count {
+            let at = a + k * (e - s);
+            for b in &src {
+                let start = at + (b.start - s);
+                let end = at + (b.end.min(e).max(b.start + 1) - s);
+                v.push(StyleBlock { start, end, ..b.clone() });
+            }
+        }
+        let n = v.len();
+        self.style_sorted((base..n).collect());
+        src.len()
+    }
+
+    /// Edit ▸ Create Style Block / Repeat Style Block… / Expand to MIDI Track /
+    /// Replace Style (XGworks menu 2003, Menu.hlp "スタイルブロック作成" …).
+    pub(super) fn style_edit_items(&mut self, ui: &mut egui::Ui) {
+        let tpls = self.style_templates();
+        ui.add_enabled_ui(!tpls.is_empty(), |ui| {
+            ui.menu_button("Create Style Block", |ui| {
+                // at the song position's measure
+                let tm = self.time_map();
+                let at = tm.bar_floor(self.cur_tick());
+                let mut last = String::new();
+                for t in &tpls {
+                    if t.style != last {
+                        ui.label(egui::RichText::new(&t.style).strong());
+                        last = t.style.clone();
+                    }
+                    if ui.button(format!("   {}", t.section)).clicked() {
+                        self.style_new(t, at, None);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                ui.add_enabled(false, egui::Button::new("Select Style… (needs the .STX files)"));
+            });
+        })
+        .response
+        .on_disabled_hover_text("No style in this song or the style clipboard (new styles come from the encrypted .STX files)");
+        let has = !self.styles().is_empty();
+        if ui.add_enabled(has, egui::Button::new("Repeat Style Block…")).clicked() {
+            let bar = self.time_map().bar_len(0);
+            let (s, e) = if self.loc_r > self.loc_l { (self.loc_l, self.loc_r) } else { (0, bar * 4) };
+            self.block_dlg = Some(super::blockops::BlockDlg::StyleRepeat { from: self.mbc(s), to: self.mbc(e), at: self.mbc(e), count: 1 });
+            ui.close_menu();
+        }
+        let sel: Vec<usize> = self.style_sel.iter().copied().filter(|&i| i < self.styles().len()).collect();
+        if ui.add_enabled(!sel.is_empty(), egui::Button::new("Expand to MIDI Track")).on_hover_text("The selected style blocks").clicked() {
+            for &i in &sel {
+                self.style_expand(i);
+            }
+            ui.close_menu();
+        }
+        let one = (sel.len() == 1).then(|| sel[0]);
+        ui.add_enabled_ui(one.is_some(), |ui| {
+            ui.menu_button("Replace Style", |ui| {
+                ui.add_enabled(false, egui::Button::new("Select Style… (needs the .STX files)"));
+                ui.separator();
+                if let Some(i) = one {
+                    let style = self.styles().get(i).map(|s| s.style.clone()).unwrap_or_default();
+                    for t in tpls.iter().filter(|t| t.style == style) {
+                        if ui.button(&t.section).clicked() {
+                            self.style_replace(i, t);
+                            ui.close_menu();
+                        }
+                    }
+                }
+            });
+        });
     }
 
     fn style_expand(&mut self, i: usize) {
@@ -583,7 +643,7 @@ impl App {
                         }
                         if item(ui, !self.style_clip.is_empty(), "Paste") {
                             // at the end of the track (Track.hlp)
-                            let end = self.styles().iter().map(|s| s.end).max().map_or(0, |e| next_bar(tm, e.saturating_sub(1)));
+                            let end = self.styles().iter().map(|s| s.end).max().map_or(0, |e| tm.next_bar(e.saturating_sub(1)));
                             self.style_paste_at(end);
                             close = true;
                         }
@@ -795,5 +855,26 @@ impl App {
                 self.style_trk_dlg = Some(d);
             }
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_style_blocks() {
+        let mut app = App::new();
+        app.edit = vec![xgworks_core::EditTrack { conductor: true, ..Default::default() }];
+        let blk = |start: u32, end: u32, section: &str| StyleBlock { start, end, section: section.into(), ..Default::default() };
+        // bars 1–2 Main A, 3 Fill In, 5 Ending (outside the range)
+        app.edit[0].styles = vec![blk(0, 3840, "Main A"), blk(3840, 5760, "Fill In AA"), blk(7680, 9600, "Ending A")];
+        // bars 1–3 twice from bar 9
+        let n = app.style_repeat(0, 5760, 15360, 2);
+        assert_eq!(n, 2);
+        let v: Vec<(u32, u32, &str)> = app.styles().iter().map(|s| (s.start, s.end, s.section.as_str())).collect();
+        assert_eq!(v.len(), 7);
+        assert_eq!(&v[3..], &[(15360, 19200, "Main A"), (19200, 21120, "Fill In AA"), (21120, 24960, "Main A"), (24960, 26880, "Fill In AA")]);
+        assert_eq!(app.style_repeat(10000, 12000, 0, 1), 0);
     }
 }

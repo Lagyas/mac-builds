@@ -15,6 +15,7 @@ mod history;
 mod icons;
 mod jobwin;
 mod listwin;
+mod winarr;
 mod lyricwin;
 mod chordwin;
 mod markerwin;

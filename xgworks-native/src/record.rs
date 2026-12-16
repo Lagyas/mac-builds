@@ -18,6 +18,42 @@ use std::sync::{Arc, Mutex};
 use xgworks_core::listev::TimeMap;
 use xgworks_core::{EditNote, Event};
 
+/// The record track (the Track View's Rec column; Track record, Alt+O, in
+/// the Piano Roll / Staff / Drum windows - XGworks.exe 0x42b98a: the
+/// edited track becomes the only one to record, again = none).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub(super) enum RecSel {
+    /// The selected track (no track chosen yet).
+    #[default]
+    Follow,
+    Track(usize),
+    /// No track records (MIDI Thru off).
+    Off,
+}
+
+impl RecSel {
+    /// The track recording goes into (`sel` = the selected track, `n` tracks).
+    pub(super) fn target(self, sel: usize, n: usize) -> Option<usize> {
+        let t = match self {
+            RecSel::Follow => sel,
+            RecSel::Track(t) => t,
+            RecSel::Off => return None,
+        };
+        (t < n).then_some(t)
+    }
+    /// Track record on track `t`: it records, or (already the one) none does.
+    pub(super) fn toggled(self, t: usize, sel: usize, n: usize) -> RecSel {
+        if self.target(sel, n) == Some(t) { RecSel::Off } else { RecSel::Track(t) }
+    }
+    /// After the tracks were moved: old index -> new index.
+    pub(super) fn remap(self, map: impl Fn(usize) -> usize) -> RecSel {
+        match self {
+            RecSel::Track(t) => RecSel::Track(map(t)),
+            o => o,
+        }
+    }
+}
+
 /// Messages from the MIDI input with their arrival time.
 pub type InBuf = Arc<Mutex<Vec<(Instant, Vec<u8>)>>>;
 /// Where MIDI Thru goes: (device, channel), None = off.
@@ -123,7 +159,7 @@ pub fn take_block(blocks: &mut Vec<xgworks_core::EditBlock>, name: &str, s: u32,
             out.push(xgworks_core::EditBlock { start: e, raw: Vec::new(), ..b });
         }
     }
-    out.push(xgworks_core::EditBlock { name: name.to_string(), start: s, end: e, raw: Vec::new() });
+    out.push(xgworks_core::EditBlock { name: name.to_string(), start: s, end: e, raw: Vec::new(), uid: 0, link: None });
     out.sort_by_key(|b| b.start);
     *blocks = out;
 }
@@ -443,10 +479,29 @@ impl App {
         }
     }
 
-    /// Keep MIDI Thru pointed at the selected track; drop input while idle.
+    /// The track recording and MIDI Thru go to (None: Track record off).
+    pub(super) fn rec_target(&self) -> Option<usize> {
+        self.rec_sel.target(self.sel_track, self.edit.len())
+    }
+
+    /// Track record (Alt+O, XGworks' command 46031): track `ti` becomes the
+    /// record track, or - it was - no track records.
+    pub(super) fn toggle_rec_track(&mut self, ti: usize) {
+        if ti >= self.edit.len() || self.recording {
+            return;
+        }
+        self.rec_sel = self.rec_sel.toggled(ti, self.sel_track, self.edit.len());
+        let name = self.edit[ti].name.clone();
+        self.status = match self.rec_sel {
+            RecSel::Track(_) => format!("Track {} \"{}\": record track (MIDI Thru to its channel).", ti + 1, name),
+            _ => "Track record off: no track records.".into(),
+        };
+    }
+
+    /// Keep MIDI Thru pointed at the record track; drop input while idle.
     pub(super) fn record_tick(&mut self) {
-        let target = (self.thru && self.sel_track < self.edit.len()).then(|| {
-            let t = &self.edit[self.sel_track];
+        let target = self.rec_target().filter(|_| self.thru).map(|ti| {
+            let t = &self.edit[ti];
             (self.port_device(t.port()), t.channel & 0x0F)
         });
         *self.thru_target.lock().unwrap() = target;
@@ -465,10 +520,7 @@ impl App {
     /// Roll's; a quarter note without one); then the position moves on.
     fn step_record(&mut self) {
         let msgs = std::mem::take(&mut *self.in_buf.lock().unwrap());
-        let ti = self.sel_track;
-        if ti >= self.edit.len() {
-            return;
-        }
+        let Some(ti) = self.rec_target() else { return };
         let len = self.open_rolls.iter().rev().map(|(_, st)| st.pencil_len(self.ppqn as u32)).next().unwrap_or(self.ppqn as u32).max(1);
         for (_, b) in msgs {
             let Some(chord) = self.step.feed(&b) else { continue };
@@ -492,6 +544,10 @@ impl App {
             return;
         }
         self.recording = false;
+        if self.vtsr_run {
+            self.vtsr_finish();
+            return;
+        }
         let (Some(st), Some(tm)) = (self.take_start, self.play_tm.clone()) else { return };
         let ti = self.rec_track;
         if let Some(r) = self.wave_rec.take() {
@@ -725,13 +781,13 @@ impl App {
             .fill(if self.rec_armed { egui::Color32::from_rgb(200, 30, 30) } else { ui.visuals().widgets.inactive.weak_bg_fill });
         let tip = match (self.in_dev.is_some(), self.rec_set.step) {
             (false, _) => "Choose the MIDI input in Setup first (numpad +)",
-            _ if self.edit.get(self.sel_track).is_some_and(|t| t.track_type() == 2) => "Record the audio input into the selected WAVE track on Play (numpad +)",
-            (true, false) => "Record the MIDI input into the selected track on Play (numpad +)",
+            _ if self.rec_target().and_then(|t| self.edit.get(t)).is_some_and(|t| t.track_type() == 2) => "Record the audio input into the record WAVE track on Play (numpad +)",
+            (true, false) => "Record the MIDI input into the record track (Rec column) on Play (numpad +)",
             (true, true) => "Step recording: chords played go in at the song position (numpad +)",
         };
         if ui.add_enabled(!self.edit.is_empty() && !self.recording, rec).on_hover_text(tip).clicked() {
             self.rec_armed = !self.rec_armed;
-            if self.rec_armed && self.in_dev.is_none() && !self.edit.get(self.sel_track).is_some_and(|t| t.track_type() == 2) {
+            if self.rec_armed && self.in_dev.is_none() && !self.rec_target().and_then(|t| self.edit.get(t)).is_some_and(|t| t.track_type() == 2) {
                 self.status = "Choose a MIDI input in Setup ▸ MIDI input.".into();
             }
         }
@@ -766,8 +822,9 @@ impl App {
     /// the count-in: recording starts after `count_in` bars, with or
     /// without clicks.
     pub(super) fn add_clicks(&mut self, msgs: Vec<(f64, usize, Vec<u8>)>, tm: &TimeMap, from: u32, pre: u32) -> Vec<(f64, usize, Vec<u8>)> {
-        let rec = self.rec_take();
-        let click = !self.monitoring && if rec { self.metro.on_rec } else { self.metro.on_play };
+        let rec = self.rec_take() || (self.vtsr_run && !self.monitoring);
+        // Voice To Score R: the metronome is always on
+        let click = !self.monitoring && (self.vtsr_run || if rec { self.metro.on_rec } else { self.metro.on_play });
         let count_in = if rec { self.metro.count_in } else { 0 };
         self.count_in_ms = if count_in > 0 {
             let bar = tm.bar_len(from) * count_in;
@@ -787,16 +844,28 @@ impl App {
             out.extend(c);
             out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         }
+        if rec && self.vtsr_run {
+            self.recording = self.vtsr_start_input();
+            if self.recording {
+                self.take_start = Some(Instant::now());
+                self.status = format!("Voice To Score R: sing! (track {})", self.track_number(self.rec_track));
+            }
+            return out;
+        }
         if rec {
+            let Some(ti) = self.rec_target() else {
+                self.status = "No record track: Track record (Alt+O) in an editor, or click a track's Rec cell.".into();
+                return out;
+            };
             self.recording = true;
-            self.rec_track = self.sel_track;
-            if self.edit.get(self.sel_track).is_some_and(|t| t.track_type() == 2) && !self.start_wave_take() {
+            self.rec_track = ti;
+            if self.edit.get(ti).is_some_and(|t| t.track_type() == 2) && !self.start_wave_take() {
                 self.recording = false;
                 return out;
             }
             self.in_buf.lock().unwrap().clear();
             self.take_start = Some(Instant::now());
-            self.status = format!("Recording into track {}…", self.track_number(self.sel_track));
+            self.status = format!("Recording into track {}…", self.track_number(ti));
         }
         out
     }
@@ -805,6 +874,20 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_record_toggles() {
+        // the selected track until one is chosen; Alt+O on it = none; on another = that one
+        let r = RecSel::Follow;
+        assert_eq!(r.target(2, 5), Some(2));
+        let r = r.toggled(2, 2, 5);
+        assert_eq!((r, r.target(2, 5)), (RecSel::Off, None));
+        let r = r.toggled(4, 2, 5);
+        assert_eq!(r.target(0, 5), Some(4));
+        assert_eq!(r.toggled(1, 0, 5).target(0, 5), Some(1));
+        assert_eq!(RecSel::Track(9).target(0, 5), None);
+        assert_eq!(RecSel::Track(1).remap(|i| i + 2), RecSel::Track(3));
+    }
     use xgworks_core::{EditBlock, EditTrack};
 
     fn n(tick: u32, pitch: u8) -> EditNote {
@@ -845,7 +928,7 @@ mod tests {
 
     #[test]
     fn new_block_cuts_the_blocks_around_it() {
-        let b = |s, e| EditBlock { name: "A".into(), start: s, end: e, raw: Vec::new() };
+        let b = |s, e| EditBlock { name: "A".into(), start: s, end: e, raw: Vec::new(), uid: 0, link: None };
         let mut bl = vec![b(0, 3840), b(3840, 7680)];
         take_block(&mut bl, "Rec", 1920, 5760);
         let r: Vec<(&str, u32, u32)> = bl.iter().map(|x| (x.name.as_str(), x.start, x.end)).collect();

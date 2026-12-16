@@ -12,9 +12,13 @@
 //! - status: pitch under the mouse "A0(33)" and position "MMMM: B: TTT"
 
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
+use xgworks_core::listev::TimeMap;
 use xgworks_core::{EditNote, EditTrack, Event};
 
 use crate::icons;
+
+#[path = "pbwin.rs"]
+mod pbwin;
 
 /// Drum window (Drum.hlp, ref. orig_shots/drum_2.png): the same window as the
 /// Piano Roll, but rows are drum instruments in the order of XGworks'
@@ -87,14 +91,19 @@ impl DrumMap {
     }
 
     fn colour(&self, note: u8) -> Color32 {
-        match self.kinds[note as usize & 127] {
-            0 => Color32::from_rgb(20, 40, 230),
-            2 => Color32::from_rgb(70, 70, 70),
-            3 => Color32::from_rgb(255, 110, 20),
-            4 => Color32::from_rgb(220, 40, 220),
-            5 => Color32::from_rgb(70, 160, 255),
-            _ => Color32::from_rgb(40, 170, 60),
-        }
+        kind_colour(self.kinds[note as usize & 127])
+    }
+}
+
+/// The drum mark colour of a kind (inst.ini InstColor).
+pub fn kind_colour(kind: u8) -> Color32 {
+    match kind {
+        0 => Color32::from_rgb(20, 40, 230),
+        2 => Color32::from_rgb(70, 70, 70),
+        3 => Color32::from_rgb(255, 110, 20),
+        4 => Color32::from_rgb(220, 40, 220),
+        5 => Color32::from_rgb(70, 160, 255),
+        _ => Color32::from_rgb(40, 170, 60),
     }
 }
 
@@ -107,7 +116,7 @@ const SB_H: f32 = 18.0;
 const PPT_MIN: f32 = 0.01;
 const PPT_MAX: f32 = 4.0;
 /// Vertical zoom range (row height).
-const KEY_H_MIN: f32 = 4.0;
+const KEY_H_MIN: f32 = 3.0;
 const KEY_H_MAX: f32 = 24.0;
 
 const BLUE_NOTE: Color32 = Color32::from_rgb(0, 0, 220);
@@ -272,14 +281,69 @@ pub struct RollState {
     top_pitch: f32,
     quant: u32, // 0 = FREE, else note value denominator 4/8/16
     dotted: bool,
-    triplet: bool,
+    /// Tuplet grid: 0 = none, 3 = triplets … 15 (Setup ▸ Grid ▸ Tuplet).
+    tuplet: u32,
     tool: Tool,
     shape: Shape,
     /// Ctrl was held when the controller drag started (growing sine).
     curve_ctrl: bool,
     interval: u32,
-    ctl: usize,
-    ctl_value: i32,
+    /// The control sections (1–3, Piano.hlp "コントロールセクション分割"):
+    /// controller and value box of each.
+    ctl: [usize; 3],
+    ctl_value: [i32; 3],
+    n_ctl: usize,
+    /// The section a controller drag started in.
+    ctl_k: usize,
+    /// Selected controller events (indices into the track's others) of
+    /// control section `ctl_sel_k` (Edit ▸ Select All ▸ Control Section n,
+    /// or the arrow dragged over a section); the velocity section selects notes.
+    ctl_sel: Vec<usize>,
+    ctl_sel_k: usize,
+    /// Copied controller events (ticks from the first), and whether Paste
+    /// takes them (the last copy was of controller events).
+    ctl_clip: Vec<Event>,
+    paste_ctl: bool,
+    /// Setup ▸ Cursor Display.
+    show_cursor: bool,
+    /// The ruler's Display Format: Time (min: sec) instead of Measure No.
+    pub time_fmt: bool,
+    /// Staff: Setup ▸ Display Quantize (4 / 8 / 16 / 32, XGworks: 16th).
+    disp_q: u32,
+    /// Staff: Setup ▸ Layout (段設定) - the staff chosen (None = by the notes).
+    pub layout: Option<crate::staff::Clef>,
+    /// Staff: the other tracks shown with the edited one (Staff.hlp: blocks
+    /// selected together open in one window, one of them is edited), each
+    /// with its Layout, in track order.
+    pub others: Vec<(usize, Option<crate::staff::Clef>)>,
+    /// Their staves (the app refreshes them, in the order of `others`).
+    pub other_staves: Vec<crate::staff::StaffInfo>,
+    /// Pixels the other tracks' staves are scrolled up.
+    others_scroll: f32,
+    /// Print / Export with other tracks: the dialog choosing the staves to
+    /// print (XGworks menu 5200 Print All / Print None); unticked tracks.
+    pub print_dlg: bool,
+    pub print_skip: Vec<usize>,
+    /// Right click on a note: its pop-up menu (XGworks menu 6006 / Staff 5014) at a position.
+    note_menu: Option<Pos2>,
+    /// Right click on an empty place: the tools pop-up menu.
+    tool_menu: Option<Pos2>,
+    /// The note's Properties dialog: (note index, [measure, beat, clock, pitch, gate beats, gate clocks, velocity]).
+    props: Option<(usize, [i32; 7])>,
+    /// Staff: right click on the clef / key area - its pop-up menu (XGworks 5008).
+    staff_menu: Option<Pos2>,
+    /// The keyboard's / instrument button's pop-up menu (XGworks 6009): where, which note.
+    kb_menu: Option<(Pos2, u8)>,
+    /// Drum ▸ instrument button ▸ Properties: the window's own kit, row
+    /// order and colours (drumprops.rs), and the request for the dialog.
+    pub drum_kit: Option<String>,
+    pub drum_order: Option<[u8; 128]>,
+    pub drum_kinds: Vec<(u8, u8)>,
+    pub drum_props_req: Option<u8>,
+    /// An instrument button being dragged to another row (its note).
+    kb_drag: Option<u8>,
+    /// Staff ▸ Key/Time Signature Settings for the measure of this tick; the app opens it.
+    pub ks_req: Option<u32>,
     sel: Vec<usize>,
     drag: Drag,
     free_path: Vec<Pos2>,
@@ -304,6 +368,12 @@ pub struct RollState {
     pub note_len: u32,
     /// Edit ▸ Repeat (Alt+R): [from bar, to bar, insert bar, times].
     repeat: Option<[u32; 4]>,
+    /// Alt+S / Alt+M: toggle the track's solo (true) / mute (false); the app does it.
+    pub flag_req: Option<bool>,
+    /// Alt+O: Track record (the track records / none does); the app does it.
+    pub rec_req: bool,
+    /// The Pitch Bend window (toolbar button 8, Alt+D).
+    pb: Option<pbwin::PbWin>,
     /// The time scale to open with (pixels per quarter note, the last one
     /// used, from the settings) instead of fitting the song.
     pub preset_ppq: Option<f32>,
@@ -332,6 +402,25 @@ impl RollState {
         self.fitted.then_some((self.px_per_tick * self.ppqn.max(1) as f32, self.key_h))
     }
 
+    /// Staff: edit track `i` (one of the tracks shown, or another one).
+    pub fn edit_staff(&mut self, i: usize) {
+        if i == self.track {
+            return;
+        }
+        if let Some(k) = self.others.iter().position(|o| o.0 == i) {
+            let (t, l) = self.others.remove(k);
+            self.other_staves.clear();
+            self.others.push((self.track, self.layout));
+            self.others.sort_by_key(|o| o.0);
+            self.track = t;
+            self.layout = l;
+        } else {
+            self.track = i;
+        }
+        self.sel.clear();
+        self.fitted = false;
+    }
+
     pub fn set_key_h(&mut self, h: f32) {
         self.key_h = h.clamp(KEY_H_MIN, KEY_H_MAX);
     }
@@ -345,13 +434,39 @@ impl RollState {
             top_pitch: 84.0,
             quant: 16,
             dotted: false,
-            triplet: false,
+            tuplet: 0,
             tool: Tool::Pencil,
             shape: Shape::Free,
             curve_ctrl: false,
             interval: 200,
-            ctl: 0,
-            ctl_value: 64,
+            ctl: [0, 4, 10],
+            ctl_value: [64, 0, 64],
+            n_ctl: 1,
+            ctl_k: 0,
+            ctl_sel: Vec::new(),
+            ctl_sel_k: 0,
+            ctl_clip: Vec::new(),
+            paste_ctl: false,
+            show_cursor: true,
+            time_fmt: false,
+            disp_q: 16,
+            layout: None,
+            others: Vec::new(),
+            other_staves: Vec::new(),
+            others_scroll: 0.0,
+            print_dlg: false,
+            print_skip: Vec::new(),
+            note_menu: None,
+            tool_menu: None,
+            props: None,
+            staff_menu: None,
+            kb_menu: None,
+            drum_kit: None,
+            drum_order: None,
+            drum_kinds: Vec::new(),
+            drum_props_req: None,
+            kb_drag: None,
+            ks_req: None,
             sel: Vec::new(),
             drag: Drag::None,
             free_path: Vec::new(),
@@ -368,11 +483,33 @@ impl RollState {
             note_len: 0,
             repeat: None,
             preset_ppq: None,
+            flag_req: None,
+            rec_req: false,
+            pb: None,
         }
     }
 }
 
 /// Song context a roll needs besides its track.
+/// Steps above the top line and below the bottom line of another track's staff.
+const OTHER_MARGIN: i32 = 7;
+
+/// Height of another track's staff in the Staff window.
+fn other_staff_h(info: &crate::staff::StaffInfo, key_h: f32) -> f32 {
+    let (top, bottom) = info.outer_lines();
+    (info.row(top) - info.row(bottom) + 2 * OTHER_MARGIN) as f32 * key_h
+}
+
+/// Setup ▸ Layout's choices (None = Auto, by the notes).
+pub const LAYOUTS: [(Option<crate::staff::Clef>, &str); 6] = [
+    (None, "Auto"),
+    (Some(crate::staff::Clef::Treble), "Upper"),
+    (Some(crate::staff::Clef::Bass), "Lower"),
+    (Some(crate::staff::Clef::Grand), "Both"),
+    (Some(crate::staff::Clef::Alto), "Alto"),
+    (Some(crate::staff::Clef::Tenor), "Tenor"),
+];
+
 pub struct RollCtx<'a> {
     /// Track indices listed in the selector (conductor hidden), display number = position + 1.
     pub visible: &'a [usize],
@@ -387,6 +524,12 @@ pub struct RollCtx<'a> {
     pub clipboard: &'a std::cell::RefCell<Vec<EditNote>>,
     /// Play a note of the track for monitoring (note, velocity).
     pub monitor: &'a dyn Fn(u8, u8),
+    /// Send MIDI out of the track's port (the Pitch Bend window's Monitor).
+    pub send: &'a dyn Fn(&[u8]),
+    /// Song time of a tick in ms (tempo map).
+    pub tick_ms: &'a dyn Fn(u32) -> f64,
+    /// The song's measures (time signatures) and tempo map.
+    pub tm: &'a TimeMap,
 }
 
 /// The note palette: (label, length in twelfths of a quarter note, key, with Ctrl).
@@ -439,10 +582,237 @@ fn sort_notes(notes: &mut Vec<EditNote>, sel: &mut Vec<usize>) {
     sel.dedup();
 }
 
+/// The selected notes for the clipboard, times from the first one.
+fn sel_notes(tr: &EditTrack, sel: &[usize]) -> Vec<EditNote> {
+    let v: Vec<EditNote> = sel.iter().filter_map(|&i| tr.notes.get(i).cloned()).collect();
+    let t0 = v.iter().map(|n| n.tick).min().unwrap_or(0);
+    v.into_iter().map(|mut n| { n.tick -= t0; n }).collect()
+}
+
+/// Note Properties values of a note: [measure, beat, clock, pitch, gate beats,
+/// gate clocks, velocity] (the song's measures and beats).
+fn props_of(n: &EditNote, tm: &TimeMap) -> [i32; 7] {
+    let (m, b, c) = tm.to_mbc(n.tick);
+    let q = tm.beat_len(n.tick).max(1) as i32;
+    [m as i32, b as i32, c as i32, n.pitch as i32, n.dur as i32 / q, n.dur as i32 % q, n.vel as i32]
+}
+
+/// The note the Properties values give (the tick and length at least 0 / 1).
+fn note_of_props(v: &[i32; 7], tm: &TimeMap) -> EditNote {
+    let tick = tm.from_mbc(v[0].max(1) as u32, v[1].max(1) as u32, 0) as i64 + v[2] as i64;
+    let tick = tick.max(0) as u32;
+    let q = tm.beat_len(tick).max(1) as i64;
+    let dur = (v[4] as i64 * q + v[5] as i64).max(1) as u32;
+    EditNote { tick, dur, pitch: v[3].clamp(0, 127) as u8, vel: v[6].clamp(1, 127) as u8 }
+}
+
+/// The Drum window's rows: `note`'s row moved to row `to` (the rows between move up / down).
+pub fn move_row(order: &mut [u8; 128], note: u8, to: usize) {
+    let Some(from) = order.iter().position(|&n| n == note) else { return };
+    let mut v = order.to_vec();
+    let n = v.remove(from);
+    v.insert(to.min(127), n);
+    order.copy_from_slice(&v);
+}
+
 impl RollState {
+    /// Select every note of `pitch` (a key's / instrument's row); `add` keeps
+    /// the selection there is.
+    fn select_row(&mut self, tr: &EditTrack, pitch: u8, add: bool) {
+        if !add {
+            self.sel.clear();
+        }
+        for (i, n) in tr.notes.iter().enumerate() {
+            if n.pitch == pitch && !self.sel.contains(&i) {
+                self.sel.push(i);
+            }
+        }
+        self.sel.sort_unstable();
+    }
+
+    /// The pop-up menus of the note and of the tools, and the Note Properties
+    /// dialog (Piano.hlp "ノートバーのポップアップメニュー", Staff.hlp; XGworks
+    /// menus 6006 / 5014 / 6005).
+    fn popups(&mut self, ctx: &egui::Context, tr: &mut EditTrack, cx: &RollCtx) -> bool {
+        let mut changed = false;
+        if let Some(at) = self.note_menu {
+            let mut close = false;
+            let is_staff = self.staff.is_some();
+            let r = egui::Area::new(egui::Id::new(("note_menu", self.track))).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(150.0);
+                    if ui.button("Copy").clicked() {
+                        *cx.clipboard.borrow_mut() = sel_notes(tr, &self.sel);
+                        self.paste_ctl = false;
+                        crate::clip::announce(ctx, "notes");
+                        close = true;
+                    }
+                    if ui.button("Delete").clicked() && !self.sel.is_empty() {
+                        self.snapshot(tr, "Delete event");
+                        let sel = std::mem::take(&mut self.sel);
+                        let mut k = 0;
+                        tr.notes.retain(|_| {
+                            k += 1;
+                            !sel.contains(&(k - 1))
+                        });
+                        changed = true;
+                        close = true;
+                    }
+                    if is_staff {
+                        // Staff.hlp "半音上げる / 半音下げる": out of the key (dragging keeps to the scale)
+                        ui.separator();
+                        for (label, d) in [("Semitone Up", 1i32), ("Semitone Down", -1)] {
+                            if ui.button(label).clicked() && !self.sel.is_empty() {
+                                self.snapshot(tr, "Change event");
+                                for &i in &self.sel {
+                                    if let Some(n) = tr.notes.get_mut(i) {
+                                        n.pitch = (n.pitch as i32 + d).clamp(0, 127) as u8;
+                                    }
+                                }
+                                if let Some(n) = self.sel.first().and_then(|&i| tr.notes.get(i)) {
+                                    (cx.monitor)(n.pitch, n.vel);
+                                }
+                                changed = true;
+                                close = true;
+                            }
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Properties…").clicked() {
+                        if let Some(&i) = self.sel.first() {
+                            if let Some(n) = tr.notes.get(i) {
+                                self.props = Some((i, props_of(n, cx.tm)));
+                            }
+                        }
+                        close = true;
+                    }
+                });
+            });
+            if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (ctx.input(|i| i.pointer.primary_clicked()) && !r.response.contains_pointer()) {
+                self.note_menu = None;
+            }
+        }
+        if let Some((at, note)) = self.kb_menu {
+            let mut close = false;
+            let r = egui::Area::new(egui::Id::new(("kb_menu", self.track))).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(120.0);
+                    if ui.button("Select All").clicked() {
+                        self.select_row(tr, note, false);
+                        close = true;
+                    }
+                    // Drum.hlp: the instrument's Properties (XGworks menu 6010)
+                    if self.drum.is_some() {
+                        ui.separator();
+                        if ui.button("Properties…").clicked() {
+                            self.drum_props_req = Some(note);
+                            close = true;
+                        }
+                    }
+                });
+            });
+            if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (ctx.input(|i| i.pointer.primary_clicked()) && !r.response.contains_pointer()) {
+                self.kb_menu = None;
+            }
+        }
+        if let Some(at) = self.staff_menu {
+            // Staff.hlp: the staff header's menu - Key/Time Signature Settings, Layout
+            let mut close = false;
+            let r = egui::Area::new(egui::Id::new(("staff_menu", self.track))).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(200.0);
+                    if ui.button("Key/Time Signature Settings…").clicked() {
+                        self.ks_req = Some(self.cursor);
+                        close = true;
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Layout").strong());
+                    use crate::staff::Clef;
+                    for (c, name) in [(None, "Auto"), (Some(Clef::Treble), "Upper"), (Some(Clef::Bass), "Lower"), (Some(Clef::Grand), "Both"), (Some(Clef::Alto), "Alto"), (Some(Clef::Tenor), "Tenor")] {
+                        if ui.radio(self.layout == c, name).clicked() {
+                            self.layout = c;
+                            self.fitted = false;
+                            close = true;
+                        }
+                    }
+                });
+            });
+            if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (ctx.input(|i| i.pointer.primary_clicked()) && !r.response.contains_pointer()) {
+                self.staff_menu = None;
+            }
+        }
+        if let Some(at) = self.tool_menu {
+            let mut close = false;
+            let r = egui::Area::new(egui::Id::new(("tool_menu", self.track))).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(120.0);
+                    for (t, label) in [(Tool::Select, "Arrow"), (Tool::Pencil, "Pencil"), (Tool::Eraser, "Eraser")] {
+                        if ui.radio(self.tool == t, label).clicked() {
+                            self.tool = t;
+                            close = true;
+                        }
+                    }
+                });
+            });
+            if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (ctx.input(|i| i.pointer.primary_clicked()) && !r.response.contains_pointer()) {
+                self.tool_menu = None;
+            }
+        }
+        if let Some((i, mut v)) = self.props {
+            let mut act = 0;
+            egui::Window::new("Note Properties").id(egui::Id::new(("note_props", self.track))).collapsible(false).resizable(false).show(ctx, |ui| {
+                egui::Grid::new("np").num_columns(4).show(ui, |ui| {
+                    ui.label("Location");
+                    ui.add(egui::DragValue::new(&mut v[0]).range(1..=9999)).on_hover_text("Measure");
+                    ui.add(egui::DragValue::new(&mut v[1]).range(1..=4)).on_hover_text("Beat");
+                    ui.add(egui::DragValue::new(&mut v[2]).range(0..=cx.ppqn as i32 - 1)).on_hover_text("Clock");
+                    ui.end_row();
+                    ui.label("Note");
+                    ui.add(egui::DragValue::new(&mut v[3]).range(0..=127));
+                    ui.label(note_name(v[3].clamp(0, 127) as u8));
+                    ui.end_row();
+                    ui.label("Gate time");
+                    ui.add(egui::DragValue::new(&mut v[4]).range(0..=9999)).on_hover_text("Beats");
+                    ui.add(egui::DragValue::new(&mut v[5]).range(0..=cx.ppqn as i32 - 1)).on_hover_text("Clocks");
+                    ui.end_row();
+                    ui.label("Velocity");
+                    ui.add(egui::DragValue::new(&mut v[6]).range(1..=127));
+                    ui.end_row();
+                });
+                ui.horizontal(|ui| {
+                    if ui.button(egui::RichText::new("OK").strong()).clicked() {
+                        act = 1;
+                    }
+                    if ui.button("Update").on_hover_text("Apply and keep the dialog open").clicked() {
+                        act = 2;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        act = 3;
+                    }
+                });
+            });
+            self.props = Some((i, v));
+            if (act == 1 || act == 2) && i < tr.notes.len() {
+                self.snapshot(tr, "Change event");
+                tr.notes[i] = note_of_props(&v, cx.tm);
+                self.sel = vec![i];
+                sort_notes(&mut tr.notes, &mut self.sel);
+                let ni = self.sel.first().copied().unwrap_or(i);
+                self.props = Some((ni, props_of(&tr.notes[ni], cx.tm)));
+                changed = true;
+            }
+            if act == 1 || act == 3 || i >= tr.notes.len() {
+                self.props = None;
+            }
+        }
+        changed
+    }
+
     /// The track's notes / events before an edit named `name` (XGworks'
     /// undo names), handed to the song's history.
     fn snapshot(&mut self, tr: &EditTrack, name: &str) {
+        // indices into the events do not survive an edit
+        self.ctl_sel.clear();
         let snap = crate::history::Snap::Tracks(vec![(self.track, tr.notes.clone(), tr.others.clone())]);
         self.history_out.push(crate::history::Step { name: name.into(), snap });
     }
@@ -473,24 +843,54 @@ fn is_black(p: u8) -> bool {
 }
 
 /// "MMMM: B: TTT" (1-based measure and beat, 4/4).
-pub fn pos_text(tick: u32, ppqn: u32) -> String {
-    let bar = ppqn * 4;
-    format!("{:04}: {}: {:03}", tick / bar + 1, (tick % bar) / ppqn + 1, tick % ppqn)
+/// A location as the status line shows it: measure: beat: clock, or
+/// min: sec: msec (the ruler's Display Format).
+pub fn pos_text(tick: u32, tm: &TimeMap, time: bool) -> String {
+    tm.loc_text(tick, time).join(": ")
+}
+
+/// The grid in clocks: a note value (1 whole … 32), dotted, or an n-tuplet:
+/// n notes in the time of the largest power of two ≤ n — the ratios of
+/// XGworks' note value table (XGworks.exe 0x6f9a58: triplets 2/3,
+/// quadruplets 4/4, quintuplets 4/5 … nonuplets 8/9). The menu commands
+/// 46009–46038 set grid = note + 7 × (dotted 1 | tuplet 2…15).
+pub fn grid_step(ppqn: u32, quant: u32, dotted: bool, tuplet: u32) -> u32 {
+    if quant == 0 {
+        return 1;
+    }
+    let base = ppqn * 4 / quant;
+    let s = if tuplet >= 2 {
+        let m = 1u32 << (31 - tuplet.leading_zeros());
+        base * m / tuplet
+    } else if dotted {
+        base * 3 / 2
+    } else {
+        base
+    };
+    s.max(1)
 }
 
 impl RollState {
+    /// Edit ▸ Select All ▸ Control Section k: every event of its controller
+    /// (the velocity section: every note).
+    fn select_section(&mut self, tr: &EditTrack, k: usize) {
+        let ctl = ctl_of(self.ctl[k]);
+        let ch = tr.channel & 0x0F;
+        if ctl == Ctl::Velocity {
+            self.sel = (0..tr.notes.len()).collect();
+            self.ctl_sel.clear();
+        } else {
+            self.sel.clear();
+            self.ctl_sel = (0..tr.others.len()).filter(|&i| ctl.value(&tr.others[i], ch).is_some()).collect();
+            self.ctl_sel_k = k;
+        }
+    }
+
     fn step(&self, ppqn: u32) -> u32 {
         if self.quant == 0 {
             return 1;
         }
-        let mut s = ppqn as f32 * 4.0 / self.quant as f32;
-        if self.dotted {
-            s *= 1.5;
-        }
-        if self.triplet {
-            s *= 2.0 / 3.0;
-        }
-        (s.round() as u32).max(1)
+        grid_step(ppqn, self.quant, self.dotted, self.tuplet)
     }
 
     /// Draw the whole roll; returns true when the track was edited.
@@ -499,7 +899,7 @@ impl RollState {
         if self.track >= tracks.len() {
             return false;
         }
-        self.toolbar(ui, cx);
+        self.toolbar(ui, cx, &tracks[self.track]);
         let ppqn = cx.ppqn.max(1);
         self.ppqn = ppqn;
         let step = self.step(ppqn);
@@ -517,27 +917,60 @@ impl RollState {
                 rmap[v as usize] = note;
             }
         }
+        // Staff: rows = diatonic steps (lines and spaces), spelled in the key
+        // in force at the note's tick (a table per key, -7 ..= 7)
+        let mut vkey = [[0u8; 128]; 15];
+        let mut rkey = [[0u8; 128]; 15];
         if let Some(info) = &self.staff {
-            // rows = diatonic steps (lines and spaces)
             let w = info.written as i32;
-            for i in 0..128u8 {
-                let step = crate::staff::spell((i as i32 + w).clamp(0, 127) as u8, info.sf).0;
-                vmap[i as usize] = info.row(step).clamp(0, 127) as u8;
-                rmap[i as usize] = (crate::staff::pitch_of_step(info.step_of_row(i as i32), info.sf) as i32 - w).clamp(0, 127) as u8;
+            for sf in -7i8..=7 {
+                let k = (sf + 7) as usize;
+                for i in 0..128u8 {
+                    let step = crate::staff::spell((i as i32 + w).clamp(0, 127) as u8, sf).0;
+                    vkey[k][i as usize] = info.row(step).clamp(0, 127) as u8;
+                    rkey[k][i as usize] = (crate::staff::pitch_of_step(info.step_of_row(i as i32), sf) as i32 - w).clamp(0, 127) as u8;
+                }
             }
+            vmap = vkey[(info.sf + 7) as usize];
+            rmap = rkey[(info.sf + 7) as usize];
         }
         let is_drum = self.drum.is_some();
         let is_staff = self.staff.is_some();
+        if let Some(i) = &mut self.staff {
+            i.min_div = self.disp_q;
+        }
+        let disp_grid = self.staff.as_ref().map_or(1, |i| i.grid(ppqn));
         let vp = move |n: u8| vmap[n as usize & 127];
         let rp = move |v: u8| rmap[v as usize & 127];
+        // the same at a tick (the Staff: in the key there)
+        let staff_keys = self.staff.as_ref().map(|i| (i.sf, i.keys.clone()));
+        let sf_at = |t: u32| staff_keys.as_ref().map(|(sf, keys)| keys.iter().take_while(|k| k.0 <= t).last().map_or(*sf, |k| k.1));
+        let vpt = |n: u8, t: u32| match sf_at(t) {
+            Some(sf) => vkey[(sf + 7) as usize][n as usize & 127],
+            None => vmap[n as usize & 127],
+        };
+        let rpt = |v: u8, t: u32| match sf_at(t) {
+            Some(sf) => rkey[(sf + 7) as usize][v as usize & 127],
+            None => rmap[v as usize & 127],
+        };
 
         // layout: ruler, notes, controller pane, tool bar, status
         let avail = ui.available_rect_before_wrap();
         // controller pane, time scroll bar, tool bar, status
-        let bottom_h = CTRL_H + SB_H + 4.0 + 30.0 + 18.0;
+        let n_ctl = self.n_ctl.clamp(1, 3);
+        let bottom_h = CTRL_H * n_ctl as f32 + SB_H + 4.0 + 30.0 + 18.0;
         let ruler = Rect::from_min_size(avail.min, Vec2::new(avail.width(), RULER_H));
-        let notes = Rect::from_min_max(Pos2::new(avail.left(), ruler.bottom()), Pos2::new(avail.right(), avail.bottom() - bottom_h));
-        let ctrl = Rect::from_min_size(Pos2::new(avail.left(), notes.bottom() + 2.0), Vec2::new(avail.width(), CTRL_H));
+        let mut notes = Rect::from_min_max(Pos2::new(avail.left(), ruler.bottom()), Pos2::new(avail.right(), avail.bottom() - bottom_h));
+        let ctrl = Rect::from_min_size(Pos2::new(avail.left(), notes.bottom() + 2.0), Vec2::new(avail.width(), CTRL_H * n_ctl as f32));
+        // Staff with other tracks: their staves in a band below the edited one
+        let others_h: f32 = self.other_staves.iter().map(|i| other_staff_h(i, self.key_h)).sum();
+        let band = (is_staff && !self.others.is_empty() && self.other_staves.len() == self.others.len()).then(|| {
+            let h = others_h.min(notes.height() * 0.5);
+            let b = Rect::from_min_max(Pos2::new(notes.left(), notes.bottom() - h), notes.max);
+            notes.max.y = b.top() - 3.0;
+            b
+        });
+        let mut staff_switch: Option<usize> = None;
         let grid_w = (avail.width() - KEY_W).max(50.0);
         if !self.fitted {
             self.px_per_tick = match self.preset_ppq {
@@ -547,11 +980,7 @@ impl RollState {
             let t = &tracks[self.track];
             if let Some(info) = &self.staff {
                 let rows = notes.height() / self.key_h;
-                let centre = match info.clef {
-                    crate::staff::Clef::Treble => 41.0,
-                    crate::staff::Clef::Bass => 29.0,
-                    crate::staff::Clef::Grand => 33.0,
-                };
+                let centre = info.centre();
                 self.top_pitch = (centre + rows / 2.0).clamp(rows.min(127.0), 127.0);
             } else if let (Some(lo), Some(hi)) = (t.notes.iter().map(|n| vp(n.pitch)).min(), t.notes.iter().map(|n| vp(n.pitch)).max()) {
                 let rows = notes.height() / self.key_h;
@@ -561,7 +990,10 @@ impl RollState {
         }
 
         // ---- input: wheel = vertical scroll, Shift = horizontal, Ctrl = zoom
-        if ui.rect_contains_pointer(Rect::from_min_max(ruler.min, ctrl.max)) {
+        if let Some(b) = band.filter(|b| ui.rect_contains_pointer(*b)) {
+            let d = ui.input(|i| i.raw_scroll_delta.y);
+            self.others_scroll = (self.others_scroll - d).clamp(0.0, (others_h - b.height()).max(0.0));
+        } else if ui.rect_contains_pointer(Rect::from_min_max(ruler.min, ctrl.max)) {
             let (d, zoom, shift, ctrl_m, mouse) = ui.input(|i| {
                 (i.raw_scroll_delta, i.zoom_delta(), i.modifiers.shift, i.modifiers.ctrl, i.pointer.hover_pos())
             });
@@ -589,33 +1021,73 @@ impl RollState {
             }
         }
         let (t0, ppt) = (self.t0, self.px_per_tick);
-        let x_of = move |t: u32| gx0 + (t as f32 - t0) * ppt;
-        let tick_of = move |x: f32| ((x - gx0) / ppt + t0).max(0.0) as u32;
+        // the Staff leaves room after each key / time signature change
+        let axis = crate::staff::Axis::new(gx0, t0, ppt, self.staff.as_ref().map_or(Vec::new(), |i| i.change_gaps(self.key_h)));
+        let gaps = axis.gaps.clone();
+        let (ax, ax2) = (axis.clone(), axis);
+        let x_of = move |t: u32| ax.x_of(t);
+        let tick_of = move |x: f32| ax2.tick_of(x);
         let snap = |t: u32| if step <= 1 { t } else { (t + step / 2) / step * step };
         let key_h = self.key_h;
         let top = self.top_pitch;
         let y_of = |p: u8| notes.top() + (top - p as f32 - 1.0) * key_h;
         let pitch_of = |y: f32| (top - 1.0 - ((y - notes.top()) / key_h).floor()).clamp(0.0, 127.0) as u8;
-        let bar = ppqn * 4;
+        let tm = cx.tm;
+        let time_fmt = self.time_fmt;
 
-        // ---------------- ruler
+        // ---------------- ruler (Piano.hlp "ロケーションセクション": measure
+        // numbers, the beats too when zoomed in; or the time, min: sec: msec)
         let p = ui.painter_at(ruler);
         p.rect_filled(ruler, 0.0, Color32::WHITE);
-        let mut b = (t0 as u32) / bar;
-        let label_every = ((40.0 / (bar as f32 * ppt)).ceil() as u32).max(1);
-        loop {
-            let x = x_of(b * bar);
-            if x > ruler.right() {
-                break;
-            }
-            if x >= gx0 {
-                p.line_segment([Pos2::new(x, ruler.bottom() - 6.0), Pos2::new(x, ruler.bottom())], Stroke::new(1.0_f32, Color32::GRAY));
-                if b % label_every == 0 {
-                    p.text(Pos2::new(x + 2.0, ruler.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, format!("{}", b + 1),
-                        egui::FontId::monospace(10.0), Color32::BLACK);
+        let tick_mark = |x: f32, h: f32| p.line_segment([Pos2::new(x, ruler.bottom() - h), Pos2::new(x, ruler.bottom())], Stroke::new(1.0_f32, Color32::GRAY));
+        let label = |x: f32, s: String, col: Color32| p.text(Pos2::new(x + 2.0, ruler.bottom() - 2.0), egui::Align2::LEFT_BOTTOM, s, egui::FontId::monospace(10.0), col);
+        let t_right = tick_of(ruler.right());
+        if time_fmt {
+            // a label every 1 / 2 / 5 / 10 / 15 / 30 / 60 s, at least 70 px apart
+            let (ms0, ms1) = (tm.to_ms(t0 as u32), tm.to_ms(t_right));
+            let px_per_ms = (ruler.right() - gx0) / (ms1 - ms0).max(1.0) as f32;
+            let step = [1000u64, 2000, 5000, 10_000, 15_000, 30_000, 60_000, 120_000, 300_000].into_iter().find(|s| *s as f32 * px_per_ms >= 70.0).unwrap_or(600_000);
+            let mut ms = (ms0 as u64) / step * step;
+            while (ms as f64) <= ms1 {
+                let x = x_of(tm.from_ms(ms as f64));
+                if x >= gx0 {
+                    tick_mark(x, 6.0);
+                    label(x, format!("{}:{:02}", ms / 60_000, ms / 1000 % 60), Color32::BLACK);
                 }
+                ms += step;
             }
-            b += 1;
+        } else {
+            let (m0, _, _) = tm.to_mbc(t0 as u32);
+            let bar_px = tm.bar_len(t0 as u32) as f32 * ppt;
+            let label_every = ((40.0 / bar_px.max(0.01)).ceil() as u32).max(1);
+            let mut m = m0;
+            loop {
+                let t = tm.from_mbc(m, 1, 0);
+                let x = x_of(t);
+                if x > ruler.right() {
+                    break;
+                }
+                let beat = tm.beat_len(t).max(1);
+                let beats = tm.bar_len(t) / beat;
+                if x >= gx0 {
+                    tick_mark(x, 6.0);
+                    if (m - 1) % label_every == 0 {
+                        label(x, format!("{m}"), Color32::BLACK);
+                    }
+                }
+                // the beats when there is room for their numbers
+                let beat_px = beat as f32 * ppt;
+                for b in 1..beats {
+                    let xb = x_of(t + b * beat);
+                    if xb >= gx0 && xb <= ruler.right() && beat_px >= 6.0 {
+                        tick_mark(xb, 3.0);
+                        if beat_px >= 28.0 {
+                            label(xb, format!("{}", b + 1), Color32::from_gray(120));
+                        }
+                    }
+                }
+                m += 1;
+            }
         }
         for (t, name) in cx.markers {
             let x = x_of(*t);
@@ -631,6 +1103,19 @@ impl RollState {
         if let Some(pos) = rr.interact_pointer_pos().filter(|_| rr.clicked()) {
             self.cursor = snap(tick_of(pos.x));
         }
+        // right click: Display Format (XGworks menu 4163)
+        rr.context_menu(|ui| {
+            ui.menu_button("Display Format", |ui| {
+                if ui.radio(!self.time_fmt, "Measure No.").clicked() {
+                    self.time_fmt = false;
+                    ui.close_menu();
+                }
+                if ui.radio(self.time_fmt, "Time").clicked() {
+                    self.time_fmt = true;
+                    ui.close_menu();
+                }
+            });
+        });
 
         // ---------------- keyboard + grid
         let p = ui.painter_at(notes);
@@ -674,24 +1159,35 @@ impl RollState {
             }
         }
         p.line_segment([Pos2::new(gx0, notes.top()), Pos2::new(gx0, notes.bottom())], Stroke::new(1.0_f32, Color32::BLACK));
-        // beat / bar lines
-        let mut t = (t0 as u32) / ppqn * ppqn;
-        while x_of(t) <= notes.right() {
-            let x = x_of(t);
-            if x > gx0 {
-                let col = if is_staff { Color32::from_gray(225) } else if t % bar == 0 { BAR_LINE } else { Color32::from_gray(205) };
-                p.line_segment([Pos2::new(x, notes.top()), Pos2::new(x, notes.bottom())], Stroke::new(1.0_f32, col));
+        // beat / bar lines (the song's measures)
+        let mut m = tm.to_mbc(t0 as u32).0;
+        'bars: loop {
+            let bt = tm.from_mbc(m, 1, 0);
+            let beat = tm.beat_len(bt).max(1);
+            let len = tm.bar_len(bt).max(beat);
+            let mut t = bt;
+            while t < bt + len {
+                let x = x_of(t);
+                if x > notes.right() {
+                    break 'bars;
+                }
+                if x > gx0 {
+                    let col = if is_staff { Color32::from_gray(225) } else if t == bt { BAR_LINE } else { Color32::from_gray(205) };
+                    p.line_segment([Pos2::new(x, notes.top()), Pos2::new(x, notes.bottom())], Stroke::new(1.0_f32, col));
+                }
+                t += beat;
             }
-            t += ppqn;
+            m += 1;
         }
 
         // staff: lines, clef, key / time signature, bar lines
-        let staff_info = self.staff;
-        let y_step = |st: i32| y_of(staff_info.map_or(st, |i| i.row(st)).clamp(0, 127) as u8) + key_h / 2.0;
+        let staff_info = self.staff.clone();
+        let y_step = |st: i32| y_of(staff_info.as_ref().map_or(st, |i| i.row(st)).clamp(0, 127) as u8) + key_h / 2.0;
         let t_end = tick_of(notes.right());
         if let Some(info) = &self.staff {
-            let v = crate::staff::View { x_of: &x_of, y_step: &y_step, half: key_h, left: notes.left(), right: notes.right(), gx0, ppqn };
-            info.draw_staff(&p, &v);
+            let v = crate::staff::View { x_of: &x_of, y_step: &y_step, half: key_h, left: notes.left(), right: notes.right(), gx0, ppqn, gaps: &gaps };
+            // the head: key and time signature in force at the left edge
+            info.at(t0 as u32).draw_staff(&p, &v);
             info.draw_bars(&p, &v, t0 as u32, t_end);
         }
 
@@ -700,7 +1196,9 @@ impl RollState {
         let mark_r = |vel: u8| (key_h * 0.5 - 2.0).max(3.0) * (0.45 + 0.55 * vel as f32 / 127.0);
         let note_rect = |n: &EditNote| {
             if is_staff {
-                let c = Pos2::new(x_of(n.tick), y_of(vp(n.pitch)) + key_h / 2.0);
+                // where the Staff draws it (Display Quantize)
+                let t = crate::staff::quantize_shown(n, disp_grid).tick;
+                let c = Pos2::new(x_of(t), y_of(vpt(n.pitch, n.tick)) + key_h / 2.0);
                 return Rect::from_center_size(c, Vec2::new(key_h * 2.6, key_h * 2.0));
             }
             if is_drum {
@@ -713,7 +1211,7 @@ impl RollState {
         {
             let trk = &tracks[self.track];
             if let Some(info) = &self.staff {
-                let v = crate::staff::View { x_of: &x_of, y_step: &y_step, half: key_h, left: notes.left(), right: notes.right(), gx0, ppqn };
+                let v = crate::staff::View { x_of: &x_of, y_step: &y_step, half: key_h, left: notes.left(), right: notes.right(), gx0, ppqn, gaps: &gaps };
                 let sel = &self.sel;
                 info.draw_notes(&p, &v, &trk.notes, &|i| sel.contains(&i), t0 as u32, t_end);
             }
@@ -736,16 +1234,83 @@ impl RollState {
             }
         }
 
+        // the other tracks' staves (display only; a click edits that track)
+        if let Some(band) = band {
+            let bp = ui.painter_at(band);
+            bp.rect_filled(band, 0.0, Color32::WHITE);
+            self.others_scroll = self.others_scroll.clamp(0.0, (others_h - band.height()).max(0.0));
+            let mut y = band.top() - self.others_scroll;
+            let mut hits = Vec::new();
+            for (k, info) in self.other_staves.iter().enumerate() {
+                let mut info = info.clone();
+                info.min_div = self.disp_q;
+                let h = other_staff_h(&info, key_h);
+                let r = Rect::from_min_size(Pos2::new(band.left(), y), Vec2::new(band.width(), h));
+                y += h;
+                if r.bottom() < band.top() || r.top() > band.bottom() {
+                    continue;
+                }
+                let top_row = info.row(info.outer_lines().0) + OTHER_MARGIN;
+                let inf = &info;
+                let ys = move |st: i32| r.top() + (top_row - inf.row(st)) as f32 * key_h + key_h / 2.0;
+                let v = crate::staff::View { x_of: &x_of, y_step: &ys, half: key_h, left: band.left(), right: band.right(), gx0, ppqn, gaps: &gaps };
+                info.at(t0 as u32).draw_staff(&bp, &v);
+                info.draw_bars(&bp, &v, t0 as u32, t_end);
+                let ti = self.others[k].0;
+                if let Some(t) = tracks.get(ti) {
+                    info.draw_notes(&bp, &v, &t.notes, &|_| false, t0 as u32, t_end);
+                }
+                let name = cx.track_names.get(ti).map_or("", |s| s.as_str());
+                bp.text(Pos2::new(band.left() + 4.0, r.top() + 2.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(11.0), Color32::BLACK);
+                bp.line_segment([Pos2::new(band.left(), r.bottom()), Pos2::new(band.right(), r.bottom())], Stroke::new(1.0_f32, Color32::from_gray(200)));
+                hits.push((r, ti));
+            }
+            bp.line_segment([band.left_top(), band.right_top()], Stroke::new(2.0_f32, Color32::from_gray(150)));
+            // the edited track's name in red (Staff.hlp)
+            let name = cx.track_names.get(self.track).map_or("", |s| s.as_str());
+            p.text(Pos2::new(notes.left() + 4.0, notes.top() + 2.0), egui::Align2::LEFT_TOP, name, egui::FontId::proportional(11.0), Color32::RED);
+            let br = ui.interact(band, ui.id().with(("roll_others", self.track)), Sense::click());
+            if let Some(pos) = br.interact_pointer_pos().filter(|_| br.clicked()) {
+                staff_switch = hits.iter().find(|h| h.0.contains(pos)).map(|h| h.1);
+            }
+            br.on_hover_text("Click a staff to edit its track");
+        }
+
         // note-area interaction
         let grid_rect = Rect::from_min_max(Pos2::new(gx0, notes.top()), notes.max);
         let resp = ui.interact(grid_rect, ui.id().with(("roll_grid", self.track)), Sense::click_and_drag());
-        let kb_resp = ui.interact(kb, ui.id().with(("roll_kb", self.track)), Sense::click());
+        let kb_resp = ui.interact(kb, ui.id().with(("roll_kb", self.track)), if is_drum { Sense::click_and_drag() } else { Sense::click() });
+        // Drum.hlp: dragging an instrument button up / down moves its row there
+        if is_drum {
+            if kb_resp.drag_started_by(egui::PointerButton::Primary) {
+                self.kb_drag = ui.input(|i| i.pointer.press_origin()).map(|p| rp(pitch_of(p.y)));
+            }
+            if let (Some(_), Some(pos)) = (self.kb_drag, kb_resp.interact_pointer_pos().filter(|_| kb_resp.dragged())) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                let y = y_of(pitch_of(pos.y));
+                p.line_segment([Pos2::new(kb.left(), y), Pos2::new(kb.right(), y)], Stroke::new(2.0_f32, SEL_NOTE));
+            }
+            if kb_resp.drag_stopped() {
+                if let (Some(note), Some(pos), Some(d)) = (self.kb_drag.take(), kb_resp.interact_pointer_pos(), self.drum.as_mut()) {
+                    move_row(&mut d.order, note, 127 - pitch_of(pos.y) as usize);
+                    self.drum_order = Some(d.order);
+                }
+            }
+        }
+        if is_staff && kb_resp.secondary_clicked() {
+            self.staff_menu = kb_resp.interact_pointer_pos();
+        } else if let Some(pos) = kb_resp.interact_pointer_pos().filter(|_| kb_resp.secondary_clicked()) {
+            // Piano.hlp / Drum.hlp: right-click a key / an instrument button = [Select All]
+            self.kb_menu = Some((pos, rp(pitch_of(pos.y))));
+        }
         if let Some(pos) = kb_resp.interact_pointer_pos().filter(|_| kb_resp.clicked()) {
             let n = rp(pitch_of(pos.y));
             (cx.monitor)(n, self.new_vel);
-            if is_drum && kb_resp.double_clicked() {
-                // double-click an instrument button = select its whole row
-                self.sel = (0..tracks[self.track].notes.len()).filter(|&i| tracks[self.track].notes[i].pitch == n).collect();
+            if !is_staff && kb_resp.double_clicked() {
+                // double-click a key / an instrument button = select its whole row,
+                // with Ctrl added to the selection (Piano.hlp, Drum.hlp)
+                let add = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                self.select_row(&tracks[self.track], n, add);
             }
         }
         if let Some(pos) = resp.hover_pos().or(kb_resp.hover_pos()) {
@@ -755,7 +1320,7 @@ impl RollState {
                 None => format!("{}({})", note_name(pi), pi),
             };
             if resp.hovered() {
-                self.hover = format!("{}   {}", self.hover, pos_text(tick_of(pos.x), ppqn));
+                self.hover = format!("{}   {}", self.hover, pos_text(tick_of(pos.x), tm, time_fmt));
             }
         }
         let hit = |pos: Pos2, notes: &[EditNote]| notes.iter().rposition(|n| note_rect(n).contains(pos));
@@ -791,7 +1356,24 @@ impl RollState {
         }
 
         // clicks
-        if resp.secondary_clicked() || (resp.clicked() && self.tool == Tool::Eraser) {
+        if resp.secondary_clicked() && self.tool != Tool::Eraser {
+            // Piano.hlp: on a note its pop-up menu (the note selected), elsewhere the tools
+            if let Some(pos) = resp.interact_pointer_pos() {
+                match hit(pos, &tr.notes) {
+                    Some(i) => {
+                        if !self.sel.contains(&i) {
+                            self.sel = vec![i];
+                        }
+                        self.note_menu = Some(pos);
+                        self.tool_menu = None;
+                    }
+                    None => {
+                        self.tool_menu = Some(pos);
+                        self.note_menu = None;
+                    }
+                }
+            }
+        } else if resp.secondary_clicked() || (resp.clicked() && self.tool == Tool::Eraser) {
             if let Some(pos) = resp.interact_pointer_pos() {
                 if let Some(i) = hit(pos, &tr.notes) {
                     self.snapshot(tr, "Delete event");
@@ -819,7 +1401,7 @@ impl RollState {
                         self.snapshot(tr, "Insert event");
                         let raw = tick_of(pos.x);
                         let st = if step <= 1 { raw } else { raw / step * step };
-                        let pitch = rp(pitch_of(pos.y));
+                        let pitch = rpt(pitch_of(pos.y), st);
                         let dur = if self.note_len > 0 {
                             (ppqn * self.note_len / 12).max(1)
                         } else if is_drum {
@@ -857,14 +1439,14 @@ impl RollState {
                         self.drag = if near_end(pos, n) {
                             Drag::Resize { anchor: i, dlen: (n.tick + n.dur) as i64 - raw as i64 }
                         } else {
-                            Drag::Move { dtick: n.tick as i64 - raw as i64, dpitch: vp(n.pitch) as i32 - pi as i32, anchor: i }
+                            Drag::Move { dtick: n.tick as i64 - raw as i64, dpitch: vpt(n.pitch, n.tick) as i32 - pi as i32, anchor: i }
                         };
                     }
                     (Tool::Pencil, None) if is_drum => self.drag = Drag::Rubber { from: pos },
                     (Tool::Pencil, None) => {
                         let st = if step <= 1 { raw } else { raw / step * step };
                         let len = if self.note_len > 0 { (ppqn * self.note_len / 12).max(1) } else { step.max(ppqn / 4) };
-                        self.drag = Drag::Create { pitch: rp(pi), start: st, cur: st + len };
+                        self.drag = Drag::Create { pitch: rpt(pi, st), start: st, cur: st + len };
                     }
                     (Tool::Select, None) => self.drag = Drag::Rubber { from: pos },
                 }
@@ -876,12 +1458,16 @@ impl RollState {
                     Drag::Move { dtick, dpitch, anchor } if anchor < tr.notes.len() => {
                         let nt = snap(((tick_of(pos.x) as i64 + dtick).max(0)) as u32) as i64;
                         let np = (pitch_of(pos.y) as i32 + dpitch).clamp(0, 127);
-                        let (dt, dp) = (nt - tr.notes[anchor].tick as i64, np - vp(tr.notes[anchor].pitch) as i32);
+                        let (dt, dp) = (nt - tr.notes[anchor].tick as i64, np - vpt(tr.notes[anchor].pitch, tr.notes[anchor].tick) as i32);
                         if dt != 0 || dp != 0 {
                             for &i in &self.sel {
                                 if let Some(n) = tr.notes.get_mut(i) {
+                                    // moved in time only: the pitch stays (accidentals too)
+                                    let row = vpt(n.pitch, n.tick) as i32 + dp;
                                     n.tick = (n.tick as i64 + dt).max(0) as u32;
-                                    n.pitch = rp((vp(n.pitch) as i32 + dp).clamp(0, 127) as u8);
+                                    if dp != 0 {
+                                        n.pitch = rpt(row.clamp(0, 127) as u8, n.tick);
+                                    }
                                 }
                             }
                             if dp != 0 {
@@ -962,7 +1548,7 @@ impl RollState {
         // note palette keys (ShortCut.hlp): F2..F12 length, Ctrl = triplets, Shift = velocity
         if ui.ctx().input(|i| i.focused) && !ui.ctx().wants_keyboard_input() {
             for (_, len, key, ctrl) in PALETTE {
-                if ui.input(|i| i.key_pressed(key) && i.modifiers.ctrl == ctrl && !i.modifiers.shift) {
+                if ui.input(|i| i.key_pressed(key) && i.modifiers.ctrl == ctrl && !i.modifiers.shift && !i.modifiers.alt) {
                     self.note_len = len;
                 }
             }
@@ -991,18 +1577,43 @@ impl RollState {
                 (k(egui::Key::ArrowUp), k(egui::Key::ArrowDown), k(egui::Key::ArrowLeft), k(egui::Key::ArrowRight))
             });
             let del = ek.del || ui.input(|i| i.key_pressed(egui::Key::Backspace));
-            let sel_notes = |tr: &EditTrack, sel: &[usize]| -> Vec<EditNote> {
-                let v: Vec<EditNote> = sel.iter().filter_map(|&i| tr.notes.get(i).cloned()).collect();
-                let t0 = v.iter().map(|n| n.tick).min().unwrap_or(0);
-                v.into_iter().map(|mut n| { n.tick -= t0; n }).collect()
-            };
             if ek.all {
                 self.sel = (0..tr.notes.len()).collect();
+                self.ctl_sel.clear();
             }
-            if (ek.copy || ek.cut) && !self.sel.is_empty() {
+            // selected controller events: copy / cut / delete them
+            if !self.ctl_sel.is_empty() && self.sel.is_empty() && (ek.copy || ek.cut || del) {
+                let mut idx: Vec<usize> = self.ctl_sel.iter().copied().filter(|&i| i < tr.others.len()).collect();
+                idx.sort();
+                if ek.copy || ek.cut {
+                    let t0 = idx.iter().map(|&i| tr.others[i].t()).min().unwrap_or(0);
+                    self.ctl_clip = idx.iter().map(|&i| tr.others[i].shifted(0u32.wrapping_sub(t0))).collect();
+                    self.paste_ctl = true;
+                    crate::clip::announce(ui.ctx(), "events");
+                }
+                if ek.cut || del {
+                    self.snapshot(tr, if ek.cut { "Cut event" } else { "Delete event" });
+                    for &i in idx.iter().rev() {
+                        tr.others.remove(i);
+                    }
+                    changed = true;
+                }
+            } else if (ek.copy || ek.cut) && !self.sel.is_empty() {
                 *cx.clipboard.borrow_mut() = sel_notes(tr, &self.sel);
+                self.paste_ctl = false;
                 crate::clip::announce(ui.ctx(), "notes");
             }
+            if ek.paste && self.paste_ctl && !self.ctl_clip.is_empty() {
+                self.snapshot(tr, "Paste event");
+                let len = self.ctl_clip.iter().map(|e| e.t()).max().unwrap_or(0) + 1;
+                for e in self.ctl_clip.clone() {
+                    tr.others.push(e.shifted(self.cursor));
+                }
+                tr.others.sort_by_key(|e| e.t());
+                self.cursor += len;
+                changed = true;
+            }
+            let ek = crate::clip::EditKeys { paste: ek.paste && !self.paste_ctl, ..ek };
             if (ek.cut || del) && !self.sel.is_empty() {
                 self.snapshot(tr, if ek.cut { "Cut event" } else { "Delete event" });
                 let sel = std::mem::take(&mut self.sel);
@@ -1038,8 +1649,11 @@ impl RollState {
                 let dt: i64 = if right { step.max(1) as i64 } else if left { -(step.max(1) as i64) } else { 0 };
                 for &i in &self.sel {
                     if let Some(n) = tr.notes.get_mut(i) {
-                        n.pitch = rp((vp(n.pitch) as i32 + dp).clamp(0, 127) as u8);
+                        let row = vpt(n.pitch, n.tick) as i32 + dp;
                         n.tick = (n.tick as i64 + dt).max(0) as u32;
+                        if dp != 0 {
+                            n.pitch = rpt(row.clamp(0, 127) as u8, n.tick);
+                        }
                     }
                 }
                 changed = true;
@@ -1048,15 +1662,41 @@ impl RollState {
                 sort_notes(&mut tr.notes, &mut self.sel);
             }
         }
+        // Setup ▸ Split: Alt+F1 / Alt+F2 add / delete a control section;
+        // Setup ▸ Solo / Mute: Alt+S / Alt+M (Menu.hlp "トラックソロ")
+        if ui.ctx().input(|i| i.focused) && !ui.ctx().wants_keyboard_input() {
+            let (f1, f2, so, mu, rec) = ui.input(|i| {
+                let a = i.modifiers.alt && !i.modifiers.ctrl;
+                (a && i.key_pressed(egui::Key::F1), a && i.key_pressed(egui::Key::F2), a && i.key_pressed(egui::Key::S), a && i.key_pressed(egui::Key::M), a && i.key_pressed(egui::Key::O))
+            });
+            // Setup ▸ Track record (Alt+O, XGworks' 46031)
+            self.rec_req |= rec;
+            if f1 {
+                self.n_ctl = (self.n_ctl + 1).min(3);
+            }
+            if f2 {
+                self.n_ctl = self.n_ctl.saturating_sub(1).max(1);
+            }
+            if so || mu {
+                self.flag_req = Some(so);
+            }
+            if self.drum.is_none() && ui.input(|i| i.modifiers.alt && !i.modifiers.ctrl && i.key_pressed(egui::Key::D)) {
+                self.open_pb();
+            }
+        }
+        changed |= self.pb_window(ui.ctx(), tr, cx);
+        changed |= self.popups(ui.ctx(), tr, cx);
         // Repeat (Alt+R, Menu.hlp "リピート"): copies the events of a bar range
         // (only the selected notes when there is a selection) to a bar, n times
         if ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::R)) && self.repeat.is_none() {
             let (a, b) = if self.sel.is_empty() {
-                (self.cursor / bar + 1, self.cursor / bar + 2)
+                let m = cx.tm.to_mbc(self.cursor).0;
+                (m, m + 1)
             } else {
                 let lo = self.sel.iter().filter_map(|&i| tr.notes.get(i)).map(|n| n.tick).min().unwrap_or(0);
                 let hi = self.sel.iter().filter_map(|&i| tr.notes.get(i)).map(|n| n.tick + n.dur).max().unwrap_or(lo + 1);
-                (lo / bar + 1, (hi + bar - 1) / bar + 1)
+                let (mh, bh, ch) = cx.tm.to_mbc(hi);
+                (cx.tm.to_mbc(lo).0, if (bh, ch) == (1, 0) { mh } else { mh + 1 })
             };
             self.repeat = Some([a, b, b, 1]);
         }
@@ -1083,7 +1723,8 @@ impl RollState {
             self.repeat = Some(r);
             if act == 1 && r[1] > r[0] {
                 self.snapshot(tr, "Paste event");
-                let (s0, s1, at) = ((r[0] - 1) * bar, (r[1] - 1) * bar, (r[2] - 1) * bar);
+                let bar_t = |m: u32| cx.tm.from_mbc(m, 1, 0);
+                let (s0, s1, at) = (bar_t(r[0]), bar_t(r[1]), bar_t(r[2]));
                 let len = s1 - s0;
                 let src: Vec<EditNote> = if self.sel.is_empty() {
                     tr.notes.iter().filter(|n| n.tick >= s0 && n.tick < s1).cloned().collect()
@@ -1112,7 +1753,7 @@ impl RollState {
 
         // edit cursor
         let cx_x = x_of(self.cursor);
-        if cx_x >= gx0 && cx_x <= notes.right() {
+        if self.show_cursor && cx_x >= gx0 && cx_x <= notes.right() {
             p.line_segment([Pos2::new(cx_x, notes.top()), Pos2::new(cx_x, notes.bottom())], Stroke::new(1.0_f32, Color32::from_rgb(0, 150, 0)));
         }
         if let Some(t) = cx.play_tick {
@@ -1123,7 +1764,10 @@ impl RollState {
         }
 
         // ---------------- controller pane
-        changed |= self.controller_pane(ui, ctrl, tr, trk_ch, gx0, step, &x_of, &tick_of);
+        for k in 0..n_ctl {
+            let area = Rect::from_min_size(Pos2::new(ctrl.left(), ctrl.top() + CTRL_H * k as f32), Vec2::new(ctrl.width(), CTRL_H - if k + 1 < n_ctl { 2.0 } else { 0.0 }));
+            changed |= self.controller_pane(ui, area, k, tr, trk_ch, gx0, step, &x_of, &tick_of, tm);
+        }
         // ruler/notes/ctrl were painted directly; reserve their space
         ui.allocate_rect(Rect::from_min_max(avail.min, ctrl.max), Sense::hover());
 
@@ -1132,6 +1776,7 @@ impl RollState {
         let zw = 22.0;
         let sb = Rect::from_min_max(Pos2::new(gx0, sb_top), Pos2::new(avail.right() - 4.0 * zw, sb_top + SB_H));
         let page = grid_w / self.px_per_tick;
+        let bar = tm.bar_len(cx.total_ticks).max(1);
         let total = (cx.total_ticks as f32 + 4.0 * bar as f32).max(self.t0 + page);
         icons::scroll_bar(ui, sb, false, &mut self.t0, page, total, bar as f32, "roll_hsb");
         for (k, (idx, tip)) in [
@@ -1194,14 +1839,218 @@ impl RollState {
         ui.horizontal(|ui| {
             ui.monospace(&self.hover);
             if let Some(t) = cx.play_tick {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.monospace(pos_text(t as u32, ppqn)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.monospace(pos_text(t as u32, cx.tm, self.time_fmt)));
             }
         });
         self.sel.retain(|&i| i < tr.notes.len());
+        if let Some(t) = staff_switch {
+            self.edit_staff(t);
+        }
+        if self.print_dlg {
+            self.print_dialog(ui.ctx(), cx.track_names);
+        }
         changed
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, cx: &RollCtx) {
+    /// Print / Export with other tracks: which staves to print (the list's
+    /// right-click menu 5200: Print All / Print None).
+    fn print_dialog(&mut self, ctx: &egui::Context, names: &[String]) {
+        let mut rows: Vec<usize> = self.others.iter().map(|o| o.0).chain([self.track]).collect();
+        rows.sort();
+        let mut open = true;
+        let mut act = 0;
+        egui::Window::new("Print").id(egui::Id::new(("print_dlg", self as *const _ as usize))).collapsible(false).resizable(false).open(&mut open).show(ctx, |ui| {
+            ui.label("Tracks to print:");
+            let r = ui.vertical(|ui| {
+                for &ti in &rows {
+                    let mut on = !self.print_skip.contains(&ti);
+                    if ui.checkbox(&mut on, names.get(ti).map_or("", |s| s.as_str())).changed() {
+                        self.print_skip.retain(|&x| x != ti);
+                        if !on {
+                            self.print_skip.push(ti);
+                        }
+                    }
+                }
+            });
+            r.response.context_menu(|ui| {
+                if ui.button("Print All").clicked() {
+                    self.print_skip.clear();
+                    ui.close_menu();
+                }
+                if ui.button("Print None").clicked() {
+                    self.print_skip = rows.clone();
+                    ui.close_menu();
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.small_button("Print All").clicked() {
+                    self.print_skip.clear();
+                }
+                if ui.small_button("Print None").clicked() {
+                    self.print_skip = rows.clone();
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                let any = rows.iter().any(|t| !self.print_skip.contains(t));
+                if ui.add_enabled(any, egui::Button::new(egui::RichText::new("OK").strong())).clicked() {
+                    act = 1;
+                }
+                if ui.button("Cancel").clicked() {
+                    act = 2;
+                }
+            });
+        });
+        if act == 1 {
+            self.export_req = true;
+        }
+        if act != 0 || !open {
+            self.print_dlg = false;
+        }
+    }
+
+    /// Setup ▸ Grid of the original: note values, Free, Dotted and the tuplets.
+    /// Staff: Setup ▸ Display Quantize and Display size of notes.
+    fn display_menu(&mut self, ui: &mut egui::Ui, names: &[String]) {
+        ui.menu_button("Display", |ui| {
+            ui.label(egui::RichText::new("Display Quantize").strong()).on_hover_text("The shortest note shown; notes are drawn on this grid");
+            for (q, name) in [(4, "Quarter note"), (8, "8th note"), (16, "16th note"), (32, "32nd note")] {
+                if ui.radio(self.disp_q == q, name).clicked() {
+                    self.disp_q = q;
+                    ui.close_menu();
+                }
+            }
+            if ui.button("Key/Time Signature Settings…").on_hover_text("The key and time signature from the edit cursor's measure (master track)").clicked() {
+                self.ks_req = Some(self.cursor);
+                ui.close_menu();
+            }
+            ui.separator();
+            // Setup ▸ Layout (Staff.hlp "楽譜の段設定"): the staff the track is written on
+            ui.label(egui::RichText::new("Layout").strong()).on_hover_text("The staff the notes are written on (XGworks' Layout dialog)");
+            use crate::staff::Clef;
+            if self.others.is_empty() {
+                for (c, name) in [(None, "Auto (by the notes)"), (Some(Clef::Treble), "Upper (treble)"), (Some(Clef::Bass), "Lower (bass)"),
+                                  (Some(Clef::Grand), "Both (grand staff)"), (Some(Clef::Alto), "Alto"), (Some(Clef::Tenor), "Tenor")] {
+                    if ui.radio(self.layout == c, name).clicked() {
+                        self.layout = c;
+                        self.fitted = false;
+                        ui.close_menu();
+                    }
+                }
+            } else {
+                // the Layout dialog's list: No., track, staff (right click: menu 5210)
+                let mut rows: Vec<(usize, Option<Clef>)> = self.others.clone();
+                rows.push((self.track, self.layout));
+                rows.sort_by_key(|r| r.0);
+                let mut set: Option<(Option<usize>, Option<Clef>)> = None;
+                let g = egui::Grid::new(("layout_list", self.track)).num_columns(3).striped(true).show(ui, |ui| {
+                    for (k, &(ti, c)) in rows.iter().enumerate() {
+                        ui.label(format!("{}", k + 1));
+                        let name = names.get(ti).map_or("", |s| s.as_str());
+                        ui.label(if ti == self.track { egui::RichText::new(name).color(Color32::RED) } else { egui::RichText::new(name) });
+                        let label = LAYOUTS.iter().find(|l| l.0 == c).map_or("Auto", |l| l.1);
+                        ui.menu_button(label, |ui| {
+                            for (lc, ln) in LAYOUTS {
+                                if ui.radio(lc == c, ln).clicked() {
+                                    set = Some((Some(ti), lc));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+                g.response.context_menu(|ui| {
+                    for (lc, ln) in [(Some(Clef::Treble), "All Upper"), (Some(Clef::Bass), "All Lower"), (Some(Clef::Grand), "All Both"), (None, "All Auto")] {
+                        if ui.button(ln).clicked() {
+                            set = Some((None, lc));
+                            ui.close_menu();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    for (lc, ln) in [(Some(Clef::Treble), "All Upper"), (Some(Clef::Bass), "All Lower"), (Some(Clef::Grand), "All Both"), (None, "All Auto")] {
+                        if ui.small_button(ln).clicked() {
+                            set = Some((None, lc));
+                        }
+                    }
+                });
+                if let Some((which, c)) = set {
+                    if which.is_none() || which == Some(self.track) {
+                        self.layout = c;
+                        self.fitted = false;
+                    }
+                    for o in self.others.iter_mut().filter(|o| which.is_none() || which == Some(o.0)) {
+                        o.1 = c;
+                    }
+                }
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("Display size of notes").strong());
+            // half a staff space in pixels; Medium is the Staff's default
+            for (h, name) in [(7.0, "Large"), (5.0, "Medium"), (4.0, "Small"), (3.0, "Smallest")] {
+                if ui.radio((self.key_h - h).abs() < 0.01, name).clicked() {
+                    self.set_key_h(h);
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+
+    fn grid_menu(&mut self, ui: &mut egui::Ui) {
+        let label = match (self.quant, self.dotted, self.tuplet) {
+            (0, ..) => "Grid: Free".to_string(),
+            (q, d, t) => format!("Grid: 1/{q}{}{}", if d { "." } else { "" }, if t >= 2 { format!(" {t}-tuplet") } else { String::new() }),
+        };
+        ui.menu_button(label, |ui| {
+            ui.label(egui::RichText::new("Note").strong());
+            for (q, name) in [(1, "Whole note"), (2, "Half note"), (4, "Quarter note"), (8, "8th note"), (16, "16th note"), (32, "32nd note"), (0, "Free")] {
+                if ui.radio(self.quant == q, name).clicked() {
+                    self.quant = q;
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            if ui.checkbox(&mut self.dotted, "Dotted").changed() && self.dotted {
+                self.tuplet = 0;
+            }
+            ui.checkbox(&mut self.show_cursor, "Cursor Display").on_hover_text("Show the edit cursor (the green line)");
+            ui.menu_button("Tuplet", |ui| {
+                const NAMES: [&str; 13] = ["Triplets", "Quadruplets", "Quintuplets", "Sextuplets", "Septuplets", "Octuplets", "Noneplets",
+                    "10-tuplets", "11-tuplets", "12-tuplets", "13-tuplets", "14-tuplets", "15-tuplets"];
+                for (i, name) in NAMES.iter().enumerate() {
+                    let n = i as u32 + 3;
+                    if ui.radio(self.tuplet == n, *name).clicked() {
+                        // the same item again turns it off (XGworks)
+                        self.tuplet = if self.tuplet == n { 0 } else { n };
+                        if self.tuplet != 0 {
+                            self.dotted = false;
+                        }
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+    }
+
+    /// Edit ▸ Select All of the original: the notes or a control section's events.
+    fn select_menu(&mut self, ui: &mut egui::Ui, tr: &EditTrack) {
+        ui.menu_button("Select All", |ui| {
+            if ui.add(egui::Button::new("Select note").shortcut_text("Ctrl+A")).clicked() {
+                self.sel = (0..tr.notes.len()).collect();
+                self.ctl_sel.clear();
+                ui.close_menu();
+            }
+            for k in 0..self.n_ctl.clamp(1, 3) {
+                if ui.button(format!("Select Control Section {} ({})", k + 1, CONTROLLERS[self.ctl[k]])).clicked() {
+                    self.select_section(tr, k);
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, cx: &RollCtx, tr: &EditTrack) {
         ui.horizontal_wrapped(|ui| {
             let name = cx.track_names.get(self.track).cloned().unwrap_or_default();
             let num = cx.visible.iter().position(|&v| v == self.track).map_or(0, |k| k + 1);
@@ -1211,22 +2060,26 @@ impl RollState {
                 .show_ui(ui, |ui| {
                     for (k, &i) in cx.visible.iter().enumerate() {
                         let n = &cx.track_names[i];
-                        if ui.selectable_label(i == self.track, format!("{} {}", k + 1, n)).clicked() {
-                            self.track = i;
-                            self.sel.clear();
-                            self.fitted = false;
+                        let shown = if self.others.iter().any(|o| o.0 == i) { "  ♫" } else { "" };
+                        if ui.selectable_label(i == self.track, format!("{} {}{shown}", k + 1, n)).clicked() {
+                            self.edit_staff(i);
                         }
                     }
                 });
             ui.separator();
             // icons of the original's top bar (XGworks.exe bitmap 6008)
             ui.spacing_mut().item_spacing.x = 0.0;
-            if icons::tool_button(ui, icons::ROLL_TOP, 0, false, "V+", "Zoom in (vertical)").clicked() {
-                self.key_h = (self.key_h + 2.0).min(KEY_H_MAX);
-            }
-            if icons::tool_button(ui, icons::ROLL_TOP, 1, false, "V-", "Zoom out (vertical)").clicked() {
-                self.key_h = (self.key_h - 2.0).max(KEY_H_MIN);
-            }
+            // Piano.hlp toolbar 2 / 3: add / delete a control section (up to 3)
+            ui.add_enabled_ui(self.n_ctl < 3, |ui| {
+                if icons::tool_button(ui, icons::ROLL_TOP, 0, false, "+C", "Add Control Section (Alt+F1)").clicked() {
+                    self.n_ctl += 1;
+                }
+            });
+            ui.add_enabled_ui(self.n_ctl > 1, |ui| {
+                if icons::tool_button(ui, icons::ROLL_TOP, 1, false, "-C", "Delete Control Section (Alt+F2)").clicked() {
+                    self.n_ctl -= 1;
+                }
+            });
             ui.add_space(8.0);
             for (k, (q, txt, tip)) in [(0, "FREE", "No quantize"), (4, "1/4", "Quarter note"), (8, "1/8", "8th note"), (16, "1/16", "16th note")].into_iter().enumerate() {
                 if icons::tool_button(ui, icons::ROLL_TOP, 2 + k, self.quant == q, txt, tip).clicked() {
@@ -1235,9 +2088,37 @@ impl RollState {
             }
             if icons::tool_button(ui, icons::ROLL_TOP, 6, self.dotted, " . ", "Dotted").clicked() {
                 self.dotted = !self.dotted;
+                if self.dotted {
+                    self.tuplet = 0;
+                }
             }
-            if icons::tool_button(ui, icons::ROLL_TOP, 7, self.triplet, "3", "Triplet").clicked() {
-                self.triplet = !self.triplet;
+            if icons::tool_button(ui, icons::ROLL_TOP, 7, self.tuplet == 3, "3", "Triplet").clicked() {
+                self.tuplet = if self.tuplet == 3 { 0 } else { 3 };
+                if self.tuplet != 0 {
+                    self.dotted = false;
+                }
+            }
+            ui.add_space(4.0);
+            self.select_menu(ui, tr);
+            self.grid_menu(ui);
+            if self.staff.is_some() {
+                self.display_menu(ui, cx.track_names);
+            }
+            ui.add_space(4.0);
+            if self.staff.is_none() && self.drum.is_none() && icons::tool_button(ui, icons::ROLL_TOP, 8, self.pb.is_some(), "PB", "Pitch Bend window: guitar techniques on the selected note (Alt+D)").clicked() {
+                if self.pb.is_some() {
+                    self.pb = None;
+                } else {
+                    self.open_pb();
+                }
+            }
+            ui.add_space(8.0);
+            // vertical zoom (Setup ▸ Zoom), the main bar's icons
+            if icons::tool_button(ui, icons::MAIN_BAR, icons::ZOOM_V_IN, false, "V+", "Zoom In Vertically").clicked() {
+                self.key_h = (self.key_h + 2.0).min(KEY_H_MAX);
+            }
+            if icons::tool_button(ui, icons::MAIN_BAR, icons::ZOOM_V_OUT, false, "V-", "Zoom Out Vertically").clicked() {
+                self.key_h = (self.key_h - 2.0).max(KEY_H_MIN);
             }
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.end_row();
@@ -1255,7 +2136,11 @@ impl RollState {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.separator();
                 if ui.button(egui::RichText::new("Print / Export…").strong()).on_hover_text("The whole track as printable pages (SVG, opens in the browser / Preview: print or save as PDF there)").clicked() {
-                    self.export_req = true;
+                    if self.others.is_empty() {
+                        self.export_req = true;
+                    } else {
+                        self.print_dlg = true;
+                    }
                 }
             }
         });
@@ -1266,15 +2151,17 @@ impl RollState {
         &mut self,
         ui: &mut egui::Ui,
         area: Rect,
+        k: usize,
         tr: &mut EditTrack,
         ch: u8,
         gx0: f32,
         _step: u32,
         x_of: &dyn Fn(u32) -> f32,
         tick_of: &dyn Fn(f32) -> u32,
+        tm: &TimeMap,
     ) -> bool {
         let mut changed = false;
-        let ctl = ctl_of(self.ctl);
+        let ctl = ctl_of(self.ctl[k]);
         let (lo, hi, centre) = ctl.range();
         let left = Rect::from_min_max(area.min, Pos2::new(gx0, area.bottom()));
         let graph = Rect::from_min_max(Pos2::new(gx0, area.top()), area.max);
@@ -1290,22 +2177,23 @@ impl RollState {
         p.line_segment([Pos2::new(gx0, area.top()), Pos2::new(gx0, area.bottom())], Stroke::new(2.0_f32, Color32::from_rgb(0, 200, 0)));
         // left panel widgets: selector + value box
         let mut child = ui.child_ui(left.shrink(4.0), egui::Layout::top_down(egui::Align::LEFT), None);
-        egui::ComboBox::from_id_source(("roll_ctl", self as *const _ as usize))
+        egui::ComboBox::from_id_source(("roll_ctl", self as *const _ as usize, k))
             .width(KEY_W - 34.0)
-            .selected_text(CONTROLLERS[self.ctl])
+            .selected_text(CONTROLLERS[self.ctl[k]])
             .show_ui(&mut child, |ui| {
                 for (i, c) in CONTROLLERS.iter().enumerate() {
-                    ui.selectable_value(&mut self.ctl, i, *c);
+                    ui.selectable_value(&mut self.ctl[k], i, *c);
                 }
             });
-        child.add(egui::DragValue::new(&mut self.ctl_value).range(lo..=hi));
+        child.add(egui::DragValue::new(&mut self.ctl_value[k]).range(lo..=hi));
 
         // events
-        let events: Vec<(u32, i32)> = if ctl == Ctl::Velocity {
-            tr.notes.iter().map(|n| (n.tick, n.vel as i32)).collect()
+        let (events, idx): (Vec<(u32, i32)>, Vec<usize>) = if ctl == Ctl::Velocity {
+            tr.notes.iter().enumerate().map(|(i, n)| ((n.tick, n.vel as i32), i)).unzip()
         } else {
-            tr.others.iter().filter_map(|e| ctl.value(e, ch).map(|v| (e.t(), v))).collect()
+            tr.others.iter().enumerate().filter_map(|(i, e)| ctl.value(e, ch).map(|v| ((e.t(), v), i))).unzip()
         };
+        let is_sel = |i: usize| if ctl == Ctl::Velocity { self.sel.contains(&idx[i]) } else { self.ctl_sel_k == k && self.ctl_sel.contains(&idx[i]) };
         let base = y_of(centre.filter(|_| ctl == Ctl::PitchBend).unwrap_or(lo));
         for (i, (t, v)) in events.iter().enumerate() {
             let x = x_of(*t);
@@ -1313,7 +2201,8 @@ impl RollState {
                 continue;
             }
             let y = y_of(*v);
-            p.line_segment([Pos2::new(x, base), Pos2::new(x, y)], Stroke::new(1.0_f32, CTRL_LINE));
+            let col = if is_sel(i) { SEL_NOTE } else { CTRL_LINE };
+            p.line_segment([Pos2::new(x, base), Pos2::new(x, y)], Stroke::new(if is_sel(i) { 2.0_f32 } else { 1.0 }, col));
             if ctl == Ctl::Velocity {
                 let end = x_of(tr.notes[i].tick + tr.notes[i].dur).min(graph.right());
                 p.line_segment([Pos2::new(x, y), Pos2::new(end, y)], Stroke::new(1.0_f32, CTRL_LINE));
@@ -1323,14 +2212,46 @@ impl RollState {
         }
 
         // editing
-        let resp = ui.interact(graph, ui.id().with(("roll_ctl_g", self.track)), Sense::click_and_drag());
+        let resp = ui.interact(graph, ui.id().with(("roll_ctl_g", self.track, k)), Sense::click_and_drag());
         if let Some(pos) = resp.hover_pos() {
-            self.hover = format!("{} = {}   {}", CONTROLLERS[self.ctl], v_of(pos.y).clamp(lo, hi), pos_text(tick_of(pos.x), self.ppqn));
+            self.hover = format!("{} = {}   {}", CONTROLLERS[self.ctl[k]], v_of(pos.y).clamp(lo, hi), pos_text(tick_of(pos.x), tm, self.time_fmt));
             match self.tool {
                 Tool::Pencil => crate::cursors::show(ui.ctx(), crate::cursors::Cur::Pencil),
                 Tool::Eraser => crate::cursors::show(ui.ctx(), crate::cursors::Cur::Eraser),
                 Tool::Select => {}
             }
+        }
+        // the arrow: drag over a time range selects its events (click clears)
+        if self.tool == Tool::Select {
+            if resp.drag_started() {
+                if let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
+                    self.drag = Drag::Ctrl { from: pos };
+                    self.ctl_k = k;
+                }
+            }
+            if let (Drag::Ctrl { from }, true) = (self.drag, self.ctl_k == k) {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let r = Rect::from_x_y_ranges(from.x.min(pos.x).max(gx0)..=from.x.max(pos.x), graph.y_range());
+                    p.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(255, 0, 0, 40));
+                    if resp.drag_stopped() {
+                        let (a, b) = (tick_of(r.left()), tick_of(r.right()));
+                        let hit: Vec<usize> = events.iter().enumerate().filter(|(_, (t, _))| *t >= a && *t <= b).map(|(i, _)| idx[i]).collect();
+                        if ctl == Ctl::Velocity {
+                            self.sel = hit;
+                            self.ctl_sel.clear();
+                        } else {
+                            self.sel.clear();
+                            self.ctl_sel = hit;
+                            self.ctl_sel_k = k;
+                        }
+                        self.drag = Drag::None;
+                    }
+                }
+            }
+            if resp.clicked() {
+                self.ctl_sel.clear();
+            }
+            return false;
         }
         if !ctl.editable() {
             return false;
@@ -1339,11 +2260,12 @@ impl RollState {
             // from where the button went down, not where the drag was recognised
             if let Some(pos) = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()) {
                 self.drag = Drag::Ctrl { from: pos };
+                self.ctl_k = k;
                 self.free_path = vec![pos];
                 self.curve_ctrl = ui.input(|i| i.modifiers.command);
             }
         }
-        if let Drag::Ctrl { from } = self.drag {
+        if let (Drag::Ctrl { from }, true) = (self.drag, self.ctl_k == k) {
             if let Some(pos) = resp.interact_pointer_pos() {
                 if resp.dragged() {
                     if self.shape == Shape::Free {
@@ -1424,12 +2346,102 @@ impl RollState {
                         }
                         t = (t + self.interval.max(1)).min(t_to);
                     }
-                    self.ctl_value = value_at(t_to);
+                    self.ctl_value[k] = value_at(t_to);
                 }
                 tr.others.sort_by_key(|e| e.t());
                 changed = true;
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod props_tests {
+    use super::{note_of_props, props_of, RollState};
+    use xgworks_core::listev::TimeMap;
+    use xgworks_core::{EditNote, EditTrack, Event};
+
+    #[test]
+    fn edit_another_staff() {
+        use crate::staff::Clef;
+        let mut st = RollState::new_staff(2, crate::staff::StaffInfo::default());
+        st.layout = Some(Clef::Grand);
+        st.others = vec![(0, None), (5, Some(Clef::Bass))];
+        st.sel = vec![1];
+        st.edit_staff(5);
+        assert_eq!((st.track, st.layout), (5, Some(Clef::Bass)));
+        assert_eq!(st.others, vec![(0, None), (2, Some(Clef::Grand))]);
+        assert!(st.sel.is_empty());
+        // a track not shown: just edited, the shown ones stay
+        st.edit_staff(7);
+        assert_eq!((st.track, st.others.len()), (7, 2));
+    }
+
+    #[test]
+    fn move_a_drum_row() {
+        let mut o = [0u8; 128];
+        for (i, v) in o.iter_mut().enumerate() {
+            *v = i as u8;
+        }
+        super::move_row(&mut o, 5, 2);
+        assert_eq!(&o[..7], &[0, 1, 5, 2, 3, 4, 6]);
+        super::move_row(&mut o, 0, 3);
+        assert_eq!(&o[..7], &[1, 5, 2, 0, 3, 4, 6]);
+    }
+
+    #[test]
+    fn select_a_row() {
+        let mut t = EditTrack::default();
+        for (k, p) in [36u8, 38, 36, 42, 38].iter().enumerate() {
+            t.notes.push(EditNote { tick: k as u32 * 120, dur: 60, pitch: *p, vel: 100 });
+        }
+        let mut st = RollState::new(0);
+        st.sel = vec![3];
+        st.select_row(&t, 36, false);
+        assert_eq!(st.sel, vec![0, 2]);
+        // Ctrl + double-click: added
+        st.select_row(&t, 38, true);
+        assert_eq!(st.sel, vec![0, 1, 2, 4]);
+    }
+
+    #[test]
+    fn note_properties_round_trip() {
+        // bar 3, beat 2, clock 120; a dotted quarter (1 beat 240 clocks); C3 = 60
+        let n = EditNote { tick: 2 * 1920 + 480 + 120, dur: 720, pitch: 60, vel: 99 };
+        let tm = TimeMap::new(&[], 480);
+        let v = props_of(&n, &tm);
+        assert_eq!(v, [3, 2, 120, 60, 1, 240, 99]);
+        let b = note_of_props(&v, &tm);
+        assert_eq!((b.tick, b.dur, b.pitch, b.vel), (n.tick, n.dur, n.pitch, n.vel));
+        // nothing below the song start, a gate of at least one clock, a velocity of at least 1
+        let b = note_of_props(&[1, 1, 0, 130, 0, 0, 0], &tm);
+        assert_eq!((b.tick, b.dur, b.pitch, b.vel), (0, 1, 127, 1));
+        // in 3/4 bar 3 starts at 2 × 1440
+        let mut t = EditTrack::default();
+        t.others.push(Event::Meta { t: 0, mtype: 0x58, data: vec![3, 2, 24, 8] });
+        let tm = TimeMap::new(&[t], 480);
+        let v = props_of(&EditNote { tick: 2 * 1440 + 480, dur: 480, pitch: 60, vel: 99 }, &tm);
+        assert_eq!(&v[..3], &[3, 2, 0]);
+        assert_eq!(note_of_props(&v, &tm).tick, 2 * 1440 + 480);
+        assert_eq!(super::pos_text(1440, &tm, false), "0002: 01: 000");
+    }
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::grid_step;
+
+    #[test]
+    fn tuplet_grid() {
+        assert_eq!(grid_step(480, 8, false, 0), 240);
+        assert_eq!(grid_step(480, 8, true, 0), 360);
+        assert_eq!(grid_step(480, 8, false, 3), 160);
+        assert_eq!(grid_step(480, 8, false, 4), 240);
+        assert_eq!(grid_step(480, 4, false, 5), 384);
+        assert_eq!(grid_step(480, 8, false, 7), 137);
+        assert_eq!(grid_step(480, 32, false, 9), 53);
+        assert_eq!(grid_step(480, 16, false, 6), 80);
+        assert_eq!(grid_step(480, 0, false, 3), 1);
     }
 }

@@ -116,6 +116,19 @@ impl App {
                 GtrAction::Edited => edited = true,
                 GtrAction::Grouping => self.gtr_dlg = Some(GroupDlg::edit(&self.edit, &w.group)),
                 GtrAction::Status(m) => self.status = m,
+                GtrAction::KeyTime(t) => self.open_key_time(t),
+                GtrAction::Properties(ti, t) => {
+                    // the string track's block at the click (GtrAr.hlp: the block's Properties)
+                    if ti < self.edit.len() {
+                        self.materialize_blocks(ti);
+                        let blocks = &self.edit[ti].blocks;
+                        if !blocks.is_empty() {
+                            let bi = super::block_owner(blocks, t);
+                            let b = blocks[bi].clone();
+                            self.block_dlg = Some(super::blockops::BlockDlg::Props { ti, bi, name: b.name.clone(), start: self.mbc_of(b.start), end: self.mbc_of(b.end) });
+                        }
+                    }
+                }
             }
         }
         if edited {

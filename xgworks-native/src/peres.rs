@@ -19,6 +19,11 @@ fn u32_at(d: &[u8], o: usize) -> Option<usize> {
 
 /// The raw data of every resource of type `ty` with a numeric id: (id, bytes).
 fn resources(exe: &[u8], ty: usize) -> Vec<(u32, &[u8])> {
+    resources_by_key(exe, ty).into_iter().filter_map(|(k, d)| k.parse::<u32>().ok().filter(|_| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())).map(|id| (id, d))).collect()
+}
+
+/// Every resource of type `ty`: (decimal id or name, bytes).
+fn resources_by_key(exe: &[u8], ty: usize) -> Vec<(String, &[u8])> {
     let mut out = Vec::new();
     let _ = (|| -> Option<()> {
         let pe = u32_at(exe, 0x3C)?;
@@ -46,13 +51,19 @@ fn resources(exe: &[u8], ty: usize) -> Vec<(u32, &[u8])> {
                 continue;
             }
             for (id, p2) in entries(p1 & 0x7FFF_FFFF) {
-                if id & 0x8000_0000 != 0 {
-                    continue;
-                }
+                let key = if id & 0x8000_0000 != 0 {
+                    // a named resource: length-prefixed UTF-16
+                    let o = base + (id & 0x7FFF_FFFF);
+                    let n = u16_at(exe, o).unwrap_or(0);
+                    let units: Vec<u16> = (0..n).filter_map(|k| u16_at(exe, o + 2 + 2 * k).map(|u| u as u16)).collect();
+                    String::from_utf16_lossy(&units)
+                } else {
+                    id.to_string()
+                };
                 let Some(&(_, p3)) = entries(p2 & 0x7FFF_FFFF).first() else { continue };
                 let (Some(rva), Some(size)) = (u32_at(exe, base + p3), u32_at(exe, base + p3 + 4)) else { continue };
                 if let Some(d) = off(rva).and_then(|o| exe.get(o..o + size)) {
-                    out.push((id as u32, d));
+                    out.push((key, d));
                 }
             }
         }
@@ -64,6 +75,11 @@ fn resources(exe: &[u8], ty: usize) -> Vec<(u32, &[u8])> {
 /// All bitmaps whose numeric id passes `want`.
 pub fn load_bitmaps(exe: &[u8], want: impl Fn(u32) -> bool) -> HashMap<u32, Bitmap> {
     resources(exe, 2).into_iter().filter(|(id, _)| want(*id)).filter_map(|(id, d)| Some((id, decode_dib(d)?))).collect()
+}
+
+/// All bitmaps (numeric ids as decimal text, named ones by name) whose key passes `want`.
+pub fn load_bitmaps_by_key(exe: &[u8], want: impl Fn(&str) -> bool) -> HashMap<String, Bitmap> {
+    resources_by_key(exe, 2).into_iter().filter(|(k, _)| want(k)).filter_map(|(k, d)| Some((k, decode_dib(d)?))).collect()
 }
 
 /// A mouse cursor: image (transparent where the AND mask is set) + hot spot.

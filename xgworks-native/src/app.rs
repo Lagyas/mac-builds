@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::platform::{self, Instant};
 use crate::player::{self, open_device, send_dev, PlayHandle, SharedOut};
-use crate::{chordwin, clip, icons, jobwin, listwin, lyricwin, markerwin, midiio, staff, staff_svg, mixwin, pianoroll, pluginwin, xfwin, xged};
+use crate::{winarr, chordwin, clip, icons, jobwin, listwin, lyricwin, markerwin, midiio, staff, staff_svg, mixwin, pianoroll, pluginwin, xfwin, xged};
 
 use eframe::egui;
 use xgworks_core::mixer::{self, PartMix};
@@ -190,6 +190,9 @@ struct App {
     /// The editor a double-click on a track opens (Preferences): 0 Piano
     /// Roll, 1 Event List, 2 Staff, 3 Drum.
     dbl_editor: u8,
+    /// Window ▸ Toolbar / Status Bar (remembered in the settings).
+    show_toolbar: bool,
+    show_statusbar: bool,
     /// Size of all text and controls (Preferences), 0.7 … 2.0.
     ui_scale: f32,
     /// The Transport window (the original's Control Panel), shown by default.
@@ -240,6 +243,8 @@ struct App {
     rec_dlg: Option<record::RecDlg>,
     recording: bool,
     rec_track: usize,
+    /// The record track: the selected one, a chosen one (Rec column, Alt+O) or none.
+    rec_sel: record::RecSel,
     /// WAVE recording: the audio input while a WAVE track records; format
     /// and folder of the Record / Play settings.
     wave_rec: Option<crate::wavein::WaveRec>,
@@ -331,9 +336,26 @@ struct App {
     gtr_dlg: Option<crate::gtrwin::GroupDlg>,
     /// Plug-in ▸ Auto Arranger.
     aa: Option<aaglue::AaState>,
+    vts: Option<vtswin::VtsState>,
+    vtsr: Option<vtsrwin::VtsrState>,
+    vtsr_set: vtsrwin::VtsrSettings,
+    /// Voice To Score R's take is (about to be) running.
+    vtsr_run: bool,
+    vtsr_take: Option<vtsrwin::VtsrTake>,
+    /// Job ▸ Wave Editor TWE: its files and view settings.
+    twe: Option<twewin::TweState>,
+    twe_opts: twewin::TweOpts,
+    /// Play only this track (and the conductor's meta events).
+    play_only: Option<usize>,
+    vts_set: vtswin::VtsSettings,
+    /// Where a monitor playback starts (Voice To Score's Pre-Listen).
+    monitor_from: u32,
     /// Edit ▸ block command dialog.
     block_dlg: Option<blockops::BlockDlg>,
     demix_dlg: Option<demixdlg::DemixDlg>,
+    /// Staff ▸ Key/Time Signature Settings.
+    ks_dlg: Option<ksdlg::KsDlg>,
+    drum_dlg: Option<drumprops::DrumDlg>,
     /// Plug-in windows (Auto Play, Importer), open while Some.
     autoplay: Option<pluginwin::AutoPlay>,
     importer: Option<pluginwin::Importer>,
@@ -350,6 +372,10 @@ struct App {
     bond_first: Option<(usize, usize)>,
     /// Tools pop-up menu position.
     tv_menu: Option<egui::Pos2>,
+    /// The block pop-up menu: where, (track, block).
+    blk_menu: Option<(egui::Pos2, usize, usize)>,
+    /// Arrow tool: a block drag (move / copy / link / merge) or a frame.
+    blk_drag: Option<blockdrag::BlkDrag>,
     /// Paste chosen in the tools menu (done by the key handler).
     pending_paste: bool,
     /// Track number drag: (from row, to row).
@@ -366,6 +392,15 @@ struct App {
     paste_line: Option<(usize, u32)>,
     /// Block clipboard of the Track View.
     blk_clip: Vec<ClipBlock>,
+    /// Track View pop-ups: track number (pos, track), column button (pos, column).
+    trk_menu: Option<(egui::Pos2, usize)>,
+    hdr_menu: Option<(egui::Pos2, usize)>,
+    /// Track number ▸ Copy (whole track, absolute locations).
+    trk_clip: Vec<ClipBlock>,
+    /// Master track ▸ Copy.
+    master_clip: Option<Vec<Event>>,
+    trk_info: Option<tvpopups::TrackInfo>,
+    voice_pick: Option<tvpopups::VoicePick>,
     /// Track View undo / redo (whole-song snapshots).
     /// The song's edit history (Undo / Redo / Edit ▸ History…), shared by
     /// every window like XGworks' one undo list per document.
@@ -431,6 +466,8 @@ impl App {
             tv_bar_px: TV_BAR_PX_DEFAULT,
             roll_zoom: None,
             dbl_editor: 0,
+            show_toolbar: true,
+            show_statusbar: true,
             ui_scale: 1.0,
             show_transport: true,
             player: None,
@@ -465,6 +502,7 @@ impl App {
             wave_dir: String::new(),
             rec_dlg_wave: (false, String::new()),
             rec_track: 0,
+            rec_sel: record::RecSel::Follow,
             take_start: None,
             count_in_ms: 0.0,
             status: "Open an .XWS or .MID file.".into(),
@@ -524,12 +562,26 @@ impl App {
             gtr: None,
             gtr_dlg: None,
             aa: None,
+            vts: None,
+            vtsr: None,
+            vtsr_set: Default::default(),
+            vtsr_run: false,
+            vtsr_take: None,
+            twe: None,
+            twe_opts: Default::default(),
+            play_only: None,
+            vts_set: Default::default(),
+            monitor_from: 0,
             block_dlg: None,
             demix_dlg: None,
+            ks_dlg: None,
+            drum_dlg: None,
             tv_tool: TvTool::Arrow,
             tv_drag: None,
             bond_first: None,
             tv_menu: None,
+            blk_menu: None,
+            blk_drag: None,
             pending_paste: false,
             trk_drag: None,
             port_sel: Vec::new(),
@@ -537,6 +589,12 @@ impl App {
             blk_sel: Vec::new(),
             paste_line: None,
             blk_clip: Vec::new(),
+            trk_menu: None,
+            hdr_menu: None,
+            trk_clip: Vec::new(),
+            master_clip: None,
+            trk_info: None,
+            voice_pick: None,
             hist: Default::default(),
             hist_dlg: None,
             xg: xged::XgEditor::new(),
@@ -596,6 +654,40 @@ impl App {
                 if n < 6 {
                     self.style_colors[n] = v.parse::<u8>().unwrap_or(0).min(7);
                 }
+            } else if k.starts_with("VtsR ") {
+                let n: i64 = v.parse().unwrap_or(0);
+                let r = &mut self.vtsr_set;
+                match k {
+                    "VtsR RecordTime" => r.rec_secs = ((n.clamp(10, 60) / 10) * 10) as u32,
+                    "VtsR OctaveShift" => r.octave = n.clamp(-2, 2) as i8,
+                    "VtsR Listen" => r.listen = n.clamp(0, 7) as usize,
+                    "VtsR BackingMute" => r.mute_others = n != 0,
+                    "VtsR LowNoteLimit" => r.lo = n.clamp(22, 108) as u8,
+                    "VtsR HiNoteLimit" => r.hi = (n.clamp(22, 108) as u8).max(r.lo),
+                    "VtsR NoiseLevel" => r.noise = n.clamp(1, 32767) as u32,
+                    "VtsR ReadmeFlag" => r.tips = n != 0,
+                    "VtsR Velocity" => r.vel_detect = n != 0,
+                    "VtsR Scale" => r.scale = n.clamp(0, 2) as usize,
+                    "VtsR Quantize" => r.quant = n.clamp(0, 3) as usize,
+                    _ => {}
+                }
+            } else if k.starts_with("Vts ") {
+                let n: u32 = v.parse().unwrap_or(0);
+                let b = n.min(255) as u8;
+                let vs = &mut self.vts_set;
+                match k {
+                    "Vts Grid" if xgworks_core::vts::GRIDS.contains(&n) => vs.params.grid = n,
+                    "Vts Diatonic" => vs.params.diatonic = n != 0,
+                    "Vts Range" => vs.range = (n as usize).min(6),
+                    "Vts Custom Lo" => vs.custom.0 = b.clamp(xgworks_core::vts::CUSTOM_MIN, xgworks_core::vts::CUSTOM_MAX - 1),
+                    "Vts Custom Hi" => vs.custom.1 = b.clamp(vs.custom.0 + 1, xgworks_core::vts::CUSTOM_MAX),
+                    "Vts Sensitivity" => vs.params.sensitivity = b.min(100),
+                    "Vts Qualification" => vs.params.qualification = b.min(100),
+                    "Vts Delay" => vs.params.delay = b.min(100),
+                    "Vts Stereo" => vs.stereo = (n as usize).min(2),
+                    "Vts Replace" => vs.replace_all = n != 0,
+                    _ => {}
+                }
             } else if k.starts_with("SwMix ") {
                 let n: u32 = v.parse().unwrap_or(0);
                 match k {
@@ -641,6 +733,10 @@ impl App {
                 if let Some(i) = self.xg.models().iter().position(|m| m.0 == v) {
                     self.xg.select_model(i);
                 }
+            } else if k == "Toolbar" {
+                self.show_toolbar = v.trim() != "0";
+            } else if k == "Status Bar" {
+                self.show_statusbar = v.trim() != "0";
             } else if k == "Double Click Editor" {
                 self.dbl_editor = v.trim().parse().unwrap_or(0).min(3);
             } else if k == "UI Scale" {
@@ -737,6 +833,7 @@ impl App {
         t += &format!("XG Editor Setup={}\r\n", self.xg.setup.to_line());
         t += &format!("XGM Instrument={}\r\n", self.xgm_inst_key());
         t += &format!("Double Click Editor={}\r\nUI Scale={:.2}\r\n", self.dbl_editor, self.ui_scale);
+        t += &format!("Toolbar={}\r\nStatus Bar={}\r\n", self.show_toolbar as u8, self.show_statusbar as u8);
         t += &format!("TV Zoom={:.2},{}\r\n", self.tv_bar_px, self.row_h);
         if let Some((q, h)) = self.roll_zoom {
             t += &format!("Roll Zoom={q:.3},{h}\r\n");
@@ -766,6 +863,14 @@ impl App {
         // the SW1000XG Mixer's setup (XGworks keeps it in SwMixer.ini [Setup])
         t += &format!("[SW1000XG Mixer]\r\nSwMix Port={}\r\nSwMix Dev={}\r\nSwMix Track={}\r\nSwMix Monitor={}\r\n",
             self.sw.port, self.sw.dev, self.sw.track, self.sw.play_monitor as u8);
+        // Voice To Score (XGworks keeps it in vts.ini)
+        let vs = &self.vts_set;
+        t += &format!("[Voice To Score]\r\nVts Grid={}\r\nVts Diatonic={}\r\nVts Range={}\r\nVts Custom Lo={}\r\nVts Custom Hi={}\r\nVts Sensitivity={}\r\nVts Qualification={}\r\nVts Delay={}\r\nVts Stereo={}\r\nVts Replace={}\r\n",
+            vs.params.grid, vs.params.diatonic as u8, vs.range, vs.custom.0, vs.custom.1, vs.params.sensitivity, vs.params.qualification, vs.params.delay, vs.stereo, vs.replace_all as u8);
+        // Voice To Score R (XGworks keeps it in VtsR.ini [SETUP])
+        let r = &self.vtsr_set;
+        t += &format!("[Voice To Score R]\r\nVtsR RecordTime={}\r\nVtsR OctaveShift={}\r\nVtsR Listen={}\r\nVtsR BackingMute={}\r\nVtsR LowNoteLimit={}\r\nVtsR HiNoteLimit={}\r\nVtsR NoiseLevel={}\r\nVtsR ReadmeFlag={}\r\nVtsR Velocity={}\r\nVtsR Scale={}\r\nVtsR Quantize={}\r\n",
+            r.rec_secs, r.octave, r.listen, r.mute_others as u8, r.lo, r.hi, r.noise, r.tips as u8, r.vel_detect as u8, r.scale, r.quant);
         // as XGworks' registry key "Recent File List" (File1 = newest)
         if !self.recent.is_empty() {
             t += "[Recent File List]\r\n";
@@ -827,6 +932,7 @@ impl App {
         self.mix = self.edit.iter().map(mixer::read_part_mix).collect();
         self.mx.load_song(&self.mixer_tracks());
         self.rec_tracks = [None; 16];
+        self.rec_sel = record::RecSel::Follow;
         self.xg.sync_from_song(&self.edit);
         self.open_rolls.clear();
         self.open_lists.clear();
@@ -912,7 +1018,16 @@ impl App {
             Some((t, p)) => (t, p),
             None => (self.edit.clone(), self.ppqn),
         };
-        let from = if self.monitoring { 0 } else { self.song_pos };
+        let mut tracks = tracks;
+        if let Some(k) = self.play_only {
+            for (i, t) in tracks.iter_mut().enumerate() {
+                if i != k {
+                    t.notes.clear();
+                    t.others.retain(|e| matches!(e, Event::Meta { .. }));
+                }
+            }
+        }
+        let from = if self.monitoring { self.monitor_from } else { self.song_pos };
         let tm = xgworks_core::listev::TimeMap::new(&tracks, ppqn);
         ensure_style_tables(&tracks);
         let plan = edit_playback_plan(&tracks, ppqn);
@@ -1044,10 +1159,24 @@ mod swmixglue;
 mod gtrglue;
 #[path = "aaglue.rs"]
 mod aaglue;
+#[path = "vtswin.rs"]
+mod vtswin;
+#[path = "vtsrwin.rs"]
+mod vtsrwin;
+#[path = "twewin.rs"]
+mod twewin;
 #[path = "blockops.rs"]
 mod blockops;
+#[path = "tvpopups.rs"]
+mod tvpopups;
+#[path = "blockdrag.rs"]
+mod blockdrag;
 #[path = "demixdlg.rs"]
 mod demixdlg;
+#[path = "ksdlg.rs"]
+mod ksdlg;
+#[path = "drumprops.rs"]
+mod drumprops;
 #[path = "xgtools.rs"]
 mod xgtools;
 #[path = "xgmwin.rs"]
@@ -1169,6 +1298,8 @@ impl eframe::App for App {
                     }
                     self.repeat_chord_item(ui);
                     ui.separator();
+                    self.style_edit_items(ui);
+                    ui.separator();
                     if ui.add_enabled(has, egui::Button::new("Remove Diacritics (Lyrics)")).on_hover_text("Every lyric and text event of the song without č ř ů … (Windows-1250; undo-able)").clicked() {
                         self.tv_snapshot("Remove Diacritics");
                         let enc = self.lyrics.as_ref().map_or(lyricwin::Enc::Cp1250, |l| l.enc());
@@ -1190,6 +1321,14 @@ impl eframe::App for App {
                         ui.separator();
                         self.demix_menu(ui);
                         ui.separator();
+                        if ui.button("Voice To Score...").on_hover_text("The melody sung into the selected WAVE block as MIDI notes").clicked() {
+                            self.open_voice_to_score();
+                            ui.close_menu();
+                        }
+                        if ui.button("Wave Editor TWE").on_hover_text("The selected WAVE block's file in the wave editor").clicked() {
+                            self.open_wave_editor();
+                            ui.close_menu();
+                        }
                         if ui.button("XF Information Editor...").clicked() {
                             self.xf_dlg = Some(xfwin::XfDialog::new(xgworks_core::xfinfo::read(&self.edit)));
                             ui.close_menu();
@@ -1213,12 +1352,28 @@ impl eframe::App for App {
                         self.open_guitar_arranger();
                         ui.close_menu();
                     }
+                    if ui.add_enabled(!self.edit.is_empty(), egui::Button::new("Voice To Score R")).on_hover_text("Sing into the microphone: the voice becomes notes while it is recorded").clicked() {
+                        self.open_voice_to_score_r();
+                        ui.close_menu();
+                    }
                     if ui.button("SW1000XG Mixer").clicked() {
                         self.show_sw = true;
                         ui.close_menu();
                     }
                 });
                 ui.menu_button("Window", |ui| {
+                    // the MDI items of XGworks' Window menu
+                    for (l, a) in [("Cascade", winarr::Arrange::Cascade), ("Tile Horizontally", winarr::Arrange::TileH), ("Tile Vertically", winarr::Arrange::TileV)] {
+                        if ui.button(l).clicked() {
+                            winarr::request(ui.ctx(), a);
+                            ui.close_menu();
+                        }
+                    }
+                    if ui.button("Close All").on_hover_text("Close all editor windows").clicked() {
+                        self.close_all_windows();
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     let t = self.sel_track;
                     let has_t = t < self.edit.len();
                     if ui.add_enabled(has_t, egui::Button::new("Event List (List)      F2")).clicked() {
@@ -1273,8 +1428,10 @@ impl eframe::App for App {
                         }
                         ui.close_menu();
                     }
-                    ui.separator();
                     ui.label(egui::RichText::new("For the track selected in the Track View").small());
+                    ui.separator();
+                    ui.checkbox(&mut self.show_toolbar, "Toolbar");
+                    ui.checkbox(&mut self.show_statusbar, "Status Bar");
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("Contents                F1").clicked() {
@@ -1295,7 +1452,7 @@ impl eframe::App for App {
                 });
             });
         });
-        egui::TopBottomPanel::top("bar").frame(egui::Frame::default().fill(Color32::from_gray(232)).inner_margin(egui::Margin::symmetric(6.0, 4.0))).show(ctx, |ui| {
+        egui::TopBottomPanel::top("bar").frame(egui::Frame::default().fill(Color32::from_gray(232)).inner_margin(egui::Margin::symmetric(6.0, 4.0))).show_animated(ctx, self.show_toolbar, |ui| {
             ui.horizontal(|ui| {
                 let has = !self.edit.is_empty();
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -1357,7 +1514,7 @@ impl eframe::App for App {
             ui.horizontal_wrapped(|ui| self.editors_bar(ui));
         });
 
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("status").show_animated(ctx, self.show_statusbar, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(&self.status);
@@ -1388,7 +1545,7 @@ impl eframe::App for App {
             let playing = self.playing;
             let (mx, xg) = (&mut self.mx, &self.xg);
             let voice = |m: u8, l: u8, p: u8| xg.voice_name(m, l, p).map(str::to_string);
-            self.show_mixer = fixed_window(ctx, "mixer", "Mixer", mixwin::CLIENT, |ui| {
+            self.show_mixer = fixed_doc_window(ctx, "mixer", "Mixer", mixwin::CLIENT, |ui| {
                 acts = mx.ui(ui, &ports, port, xg.voices(), &voice, playing);
             });
             self.mixer_actions(acts);
@@ -1399,6 +1556,9 @@ impl eframe::App for App {
         self.sw_window(ctx);
         self.guitar_windows(ctx);
         self.auto_arranger_window(ctx);
+        self.voice_to_score_window(ctx);
+        self.voice_to_score_r_window(ctx);
+        self.wave_editor_window(ctx);
         if self.show_xg && !self.edit.is_empty() {
             let names: Vec<(u8, String)> = self.edit.iter().map(|t| (t.channel & 0x0F, t.name.clone())).collect();
             let mut changes = Vec::new();
@@ -1423,7 +1583,7 @@ impl eframe::App for App {
                     }
                 }
             } else {
-                self.show_xg = sub_window(ctx, "xged", "XG Editor", [600.0, 640.0], |ui| {
+                self.show_xg = doc_window(ctx, "xged", "XG Editor", [600.0, 640.0], |ui| {
                     ui.colored_label(Color32::from_rgb(0xC0, 0x60, 0x00),
                         platform::data_help("XGEditor.dll was not found, so the original XG Editor panel cannot be shown (plain lists instead)."));
                     changes = self.xg.ui(ui, &names);
@@ -1444,13 +1604,22 @@ impl eframe::App for App {
             let visible = self.visible_tracks();
             // monitoring: each track's channel on its port's device
             let outs: Vec<(usize, u8)> = self.edit.iter().map(|t| (self.port_device(t.port()), t.channel & 0x0F)).collect();
+            let tm = self.time_map();
             let mut rolls = std::mem::take(&mut self.open_rolls);
             for (_, st) in rolls.iter_mut() {
                 if st.drum.is_some() {
-                    st.drum = Some(self.drum_map(st.track));
+                    st.drum = Some(drumprops::apply_drum_props(self.drum_map(st.track), st, &self.inst_ini));
                 }
                 if st.staff.is_some() {
-                    st.staff = Some(self.staff_info(st.track));
+                    let mut info = self.staff_info(st.track);
+                    if let Some(c) = st.layout {
+                        info.clef = c; // Setup ▸ Layout
+                    }
+                    st.staff = Some(info);
+                    let n = self.edit.len();
+                    let tr = st.track;
+                    st.others.retain(|o| o.0 < n && o.0 != tr);
+                    st.other_staves = st.others.iter().map(|&(t, l)| self.layout_staff(t, l)).collect();
                 }
             }
             let mut edited = false;
@@ -1470,7 +1639,17 @@ impl eframe::App for App {
                         send_dev(&midi, dev, &[0x90 | ch, note & 0x7F, 0]);
                     }
                 };
+                let midi2 = self.midi.clone();
+                let send = move |b: &[u8]| {
+                    if open_device(&midi2, dev) {
+                        send_dev(&midi2, dev, b);
+                    }
+                };
+                let tick_ms = |t: u32| tm.to_ms(t);
                 let cx = pianoroll::RollCtx {
+                    send: &send,
+                    tick_ms: &tick_ms,
+                    tm: &tm,
                     visible: &visible,
                     ppqn: self.ppqn as u32,
                     total_ticks: self.total_ticks,
@@ -1482,17 +1661,29 @@ impl eframe::App for App {
                     monitor: &monitor,
                 };
                 let edit = &mut self.edit;
-                sub_window(ctx, ("roll", *id), &title, [1000.0, 620.0], |ui| edited |= st.ui(ui, edit, &cx))
+                doc_window(ctx, ("roll", *id), &title, [1000.0, 620.0], |ui| edited |= st.ui(ui, edit, &cx))
             });
             for (_, st) in rolls.iter_mut().filter(|(_, st)| st.export_req) {
                 st.export_req = false;
-                if let (Some(info), Some(t)) = (st.staff, self.edit.get(st.track)) {
-                    let title = format!("{} — {}", std::path::Path::new(&self.file_name).file_stem().and_then(|x| x.to_str()).unwrap_or("Song"), t.name);
+                if let (Some(info), true) = (st.staff.clone(), st.track < self.edit.len()) {
+                    let song = std::path::Path::new(&self.file_name).file_stem().and_then(|x| x.to_str()).unwrap_or("Song").to_string();
+                    // the window's tracks in track order, without the ones not to print
+                    let mut rows: Vec<(usize, staff::StaffInfo)> = st.others.iter().map(|&(ti, l)| (ti, self.layout_staff(ti, l))).collect();
+                    rows.push((st.track, info));
+                    rows.sort_by_key(|r| r.0);
+                    rows.retain(|r| st.others.is_empty() || !st.print_skip.contains(&r.0));
+                    let title = if rows.len() == 1 { format!("{song} — {}", self.edit[rows[0].0].name) } else { song };
                     let ttf = platform::read(&platform::xg4("XGmusic.ttf"));
-                    let notes: Vec<xgworks_core::EditNote> = t.notes.iter().map(|n| xgworks_core::EditNote { pitch: (n.pitch as i32 + info.written as i32).clamp(0, 127) as u8, ..n.clone() }).collect();
-                    let mut plain = info;
-                    plain.written = 0;
-                    let svg = staff_svg::export(&title, &notes, &plain, self.ppqn as u32, ttf.as_deref());
+                    let parts: Vec<(String, Vec<xgworks_core::EditNote>, staff::StaffInfo)> = rows
+                        .into_iter()
+                        .map(|(ti, mut info)| {
+                            let notes = self.edit[ti].notes.iter().map(|n| xgworks_core::EditNote { pitch: (n.pitch as i32 + info.written as i32).clamp(0, 127) as u8, ..n.clone() }).collect();
+                            info.written = 0;
+                            (self.edit[ti].name.clone(), notes, info)
+                        })
+                        .collect();
+                    let parts: Vec<staff_svg::Part> = parts.iter().map(|(name, notes, info)| staff_svg::Part { name, notes, info }).collect();
+                    let svg = staff_svg::export_parts(&title, &parts, self.ppqn as u32, ttf.as_deref());
                     let name = format!("{}.svg", title.replace(['/', '\\', ':'], "-"));
                     if let Some((msg, path)) = platform::save_song_to(&name, "svg", "SVG (print / PDF)", svg.as_bytes()) {
                         self.status = msg;
@@ -1503,6 +1694,20 @@ impl eframe::App for App {
                 }
             }
             self.open_rolls = rolls;
+            let reqs: Vec<(usize, bool)> = self.open_rolls.iter_mut().filter_map(|(_, st)| st.flag_req.take().map(|f| (st.track, f))).collect();
+            for (ti, solo) in reqs {
+                self.toggle_flag(ti, solo);
+            }
+            let recs: Vec<usize> = self.open_rolls.iter_mut().filter_map(|(_, st)| std::mem::take(&mut st.rec_req).then_some(st.track)).collect();
+            for ti in recs {
+                self.toggle_rec_track(ti);
+            }
+            if let Some(tick) = self.open_rolls.iter_mut().filter_map(|(_, st)| st.ks_req.take()).last() {
+                self.open_key_time(tick);
+            }
+            if let Some((id, note)) = self.open_rolls.iter_mut().filter_map(|(id, st)| st.drum_props_req.take().map(|n| (*id, n))).last() {
+                self.open_drum_props(id, note);
+            }
             // their edits go into the song's history; Ctrl+Z / Y there walks it
             let mut req = None;
             for (_, st) in &mut self.open_rolls {
@@ -1553,7 +1758,7 @@ impl eframe::App for App {
             lists.retain_mut(|(id, st)| {
                 let title = if st.master { "Master Track".to_string() } else { format!("List:{} - {}", *id + 1, st.title(&self.edit)) };
                 let edit = &mut self.edit;
-                sub_window(ctx, ("list", *id), &title, [1100.0, 640.0], |ui| edited |= st.ui(ui, edit, &cx, &mut out))
+                doc_window(ctx, ("list", *id), &title, [1100.0, 640.0], |ui| edited |= st.ui(ui, edit, &cx, &mut out))
             });
             self.open_lists = lists;
             let mut req = None;
@@ -1573,10 +1778,26 @@ impl eframe::App for App {
                 *a = now;
             }
             for o in out {
-                let listwin::ListOut::Send(ti, bytes) = o;
-                let dev = self.edit.get(ti).map_or(self.sel_out, |t| self.port_device(t.port()));
-                if open_device(&self.midi, dev) {
-                    send_dev(&self.midi, dev, &bytes);
+                match o {
+                    listwin::ListOut::Send(ti, bytes) => {
+                        let dev = self.edit.get(ti).map_or(self.sel_out, |t| self.port_device(t.port()));
+                        if open_device(&self.midi, dev) {
+                            send_dev(&self.midi, dev, &bytes);
+                        }
+                    }
+                    listwin::ListOut::Realize(ti, bi) => {
+                        self.blk_sel = vec![(ti, bi)];
+                        self.realize_blocks();
+                    }
+                    listwin::ListOut::Flag(ti, solo) => self.toggle_flag(ti, solo),
+                    listwin::ListOut::Locate(tick) => self.locate(tick),
+                    listwin::ListOut::LinkSource(ti, bi) => {
+                        let real = self.edit.get(ti).and_then(|t| t.blocks.get(bi)).and_then(|b| b.link.as_ref()).and_then(|l| xgworks_core::links::find_real(&self.edit, l.src));
+                        match real {
+                            Some((rt, rb)) => self.open_list(vec![listwin::Span { track: rt, block: Some(rb) }]),
+                            None => self.status = "The link's real block was not found.".into(),
+                        }
+                    }
                 }
             }
             if edited {
@@ -1600,6 +1821,8 @@ impl eframe::App for App {
         self.poll_wave_pick();
         self.block_dialog(ctx);
         self.demix_dialog(ctx);
+        self.key_time_dialog(ctx);
+        self.drum_props_dialog(ctx);
         // XF Information Editor
         if let Some(d) = &mut self.xf_dlg {
             match xfwin::ui(ctx, d) {
@@ -1667,15 +1890,28 @@ fn load_list_names() -> xgworks_core::listev::ListNames {
 }
 
 /// A fixed-size native window without panel margins (pixel-exact layouts).
-fn fixed_window(ctx: &egui::Context, id: impl std::hash::Hash, title: &str, size: [f32; 2], mut body: impl FnMut(&mut egui::Ui)) -> bool {
+fn fixed_window(ctx: &egui::Context, id: impl std::hash::Hash, title: &str, size: [f32; 2], body: impl FnMut(&mut egui::Ui)) -> bool {
+    fixed_window_ex(ctx, id, title, size, false, body)
+}
+
+/// A fixed-size editor window (the Mixer) that Window ▸ Cascade / Tile moves.
+fn fixed_doc_window(ctx: &egui::Context, id: impl std::hash::Hash, title: &str, size: [f32; 2], body: impl FnMut(&mut egui::Ui)) -> bool {
+    fixed_window_ex(ctx, id, title, size, true, body)
+}
+
+fn fixed_window_ex(ctx: &egui::Context, id: impl std::hash::Hash, title: &str, size: [f32; 2], doc: bool, mut body: impl FnMut(&mut egui::Ui)) -> bool {
     if ctx.embed_viewports() {
-        return embedded_window(ctx, id, title, size, false, body);
+        return embedded_window(ctx, id, title, size, false, doc, body);
     }
+    let place = if doc { winarr::doc_rect(ctx, egui::Id::new(("subwin", &id)), winarr::area(ctx)) } else { None };
     let mut open = true;
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of(id),
         egui::ViewportBuilder::default().with_title(title).with_inner_size(size).with_resizable(false),
         |ctx, _class| {
+            if let Some(r) = place {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.min));
+            }
             egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| body(ui));
             transport::note_space(ctx);
             if ctx.input(|i| i.viewport().close_requested()) {
@@ -1687,21 +1923,36 @@ fn fixed_window(ctx: &egui::Context, id: impl std::hash::Hash, title: &str, size
 }
 
 /// Show `body` in its own native window; returns false once the user closes it.
-fn sub_window(
+fn sub_window(ctx: &egui::Context, id: impl std::hash::Hash, title: &str, size: [f32; 2], body: impl FnMut(&mut egui::Ui)) -> bool {
+    sub_window_ex(ctx, id, title, size, false, body)
+}
+
+/// An editor window (List, Piano Roll, XG Editor, …): like `sub_window`, and
+/// Window ▸ Cascade / Tile / Close All act on it.
+fn doc_window(ctx: &egui::Context, id: impl std::hash::Hash, title: &str, size: [f32; 2], body: impl FnMut(&mut egui::Ui)) -> bool {
+    sub_window_ex(ctx, id, title, size, true, body)
+}
+
+fn sub_window_ex(
     ctx: &egui::Context,
     id: impl std::hash::Hash,
     title: &str,
     size: [f32; 2],
+    doc: bool,
     mut body: impl FnMut(&mut egui::Ui),
 ) -> bool {
     if ctx.embed_viewports() {
-        return embedded_window(ctx, id, title, size, true, body);
+        return embedded_window(ctx, id, title, size, true, doc, body);
     }
+    let place = if doc { winarr::doc_rect(ctx, egui::Id::new(("subwin", &id)), winarr::area(ctx)) } else { None };
     let mut open = true;
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of(id),
         egui::ViewportBuilder::default().with_title(title).with_inner_size(size),
         |ctx, _class| {
+            if let Some(r) = place {
+                winarr::apply_native(ctx, r);
+            }
             egui::CentralPanel::default().show(ctx, |ui| body(ui));
             transport::note_space(ctx);
             if ctx.input(|i| i.viewport().close_requested()) {
@@ -1721,9 +1972,11 @@ fn embedded_window(
     title: &str,
     size: [f32; 2],
     resizable: bool,
+    doc: bool,
     mut body: impl FnMut(&mut egui::Ui),
 ) -> bool {
-    let wid = egui::Id::new(("subwin", id));
+    let wid = egui::Id::new(("subwin", &id));
+    let place = if doc { winarr::doc_rect(ctx, wid, winarr::area(ctx)) } else { None };
     let layer = egui::LayerId::new(egui::Order::Middle, wid);
     let seen = egui::Id::new("subwin_seen").with(wid);
     if !ctx.data(|d| d.get_temp::<bool>(seen).unwrap_or(false)) {
@@ -1740,6 +1993,13 @@ fn embedded_window(
     } else {
         win.frame(egui::Frame::window(&ctx.style()).inner_margin(0.0)).fixed_size(size)
     };
+    if let Some(r) = place {
+        // one frame at the new place and size; egui keeps both afterwards
+        win = win.current_pos(r.min);
+        if resizable {
+            win = win.fixed_size((r.size() - egui::vec2(16.0, 42.0)).max(egui::vec2(200.0, 120.0)));
+        }
+    }
     let active = keys_active(ctx, layer);
     win.show(ctx, |ui| with_keys(ctx, active, || body(ui)));
     if !open {
@@ -1846,12 +2106,12 @@ pub(crate) const CHORD_TYPES: [&str; 35] = [
 
 /// The blocks a track shows: its stored blocks, or one implicit block over
 /// all its data (rounded up to the bar) when the file had none.
-fn track_blocks(t: &EditTrack, bar: u32) -> Vec<xgworks_core::EditBlock> {
+fn track_blocks(t: &EditTrack, tm: &xgworks_core::listev::TimeMap) -> Vec<xgworks_core::EditBlock> {
     if !t.blocks.is_empty() || (t.notes.is_empty() && t.others.is_empty()) {
         return t.blocks.clone();
     }
     let end = t.notes.iter().map(|n| n.tick + n.dur).chain(t.others.iter().map(|e| e.t())).max().unwrap_or(0);
-    vec![xgworks_core::EditBlock { name: t.name.clone(), start: 0, end: (end + bar - 1) / bar * bar, raw: Vec::new() }]
+    vec![xgworks_core::EditBlock { name: t.name.clone(), start: 0, end: tm.bar_ceil(end), raw: Vec::new(), uid: 0, link: None }]
 }
 
 /// Which block owns an event at tick `t`: the last block starting at or
@@ -1869,6 +2129,10 @@ struct ClipBlock {
     end: u32,
     notes: Vec<xgworks_core::EditNote>,
     others: Vec<Event>,
+    /// The block's identity and link: kept when it is moved, dropped by
+    /// `as_copy` (a copy is a new real block; a copied link another link).
+    uid: u32,
+    link: Option<xgworks_core::links::BlockLink>,
 }
 
 impl ClipBlock {
@@ -1883,7 +2147,19 @@ impl ClipBlock {
             notes: t.notes.iter().filter(|n| block_owner(&t.blocks, n.tick) == bi)
                 .map(|n| xgworks_core::EditNote { tick: n.tick.saturating_sub(t0), ..n.clone() }).collect(),
             others: t.others.iter().filter(|e| block_owner(&t.blocks, e.t()) == bi).map(|e| e.shifted(back)).collect(),
+            uid: b.uid,
+            link: b.link.clone(),
         }
+    }
+
+    /// For a copy: a new real block, or another link (the next star).
+    fn as_copy(mut self) -> Self {
+        self.uid = 0;
+        if let Some(l) = &mut self.link {
+            l.stars = 0;
+            l.last = None;
+        }
+        self
     }
 
     /// Delete block `bi` and the events it owns.
@@ -1905,7 +2181,7 @@ impl ClipBlock {
         }
         t.notes.sort_by_key(|n| (n.tick, n.pitch));
         t.others.sort_by_key(|e| e.t());
-        let blk = xgworks_core::EditBlock { name: self.name.clone(), start: self.start + off, end: self.end + off, raw: Vec::new() };
+        let blk = xgworks_core::EditBlock { name: self.name.clone(), start: self.start + off, end: self.end + off, raw: Vec::new(), uid: self.uid, link: self.link.clone() };
         t.blocks.push(blk);
         t.blocks.sort_by_key(|b| b.start);
         t.blocks.iter().position(|b| b.start == self.start + off && b.name == self.name).unwrap_or(0)
@@ -2155,6 +2431,19 @@ impl App {
             x += w;
             p.line_segment([egui::pos2(x, head.top()), egui::pos2(x, head.bottom())], egui::Stroke::new(1.0_f32, Color32::BLACK));
         }
+        // column buttons: right click = their pop-up menu (S / M / Trns/Vol)
+        let hr = ui.interact(head, ui.id().with("tv_head"), egui::Sense::click());
+        if hr.secondary_clicked() {
+            if let Some(pos) = hr.interact_pointer_pos() {
+                let mut cx = full.left();
+                for (k, (_, w)) in TV_COLS.iter().enumerate() {
+                    if pos.x >= cx && pos.x < cx + w {
+                        self.hdr_menu = Some((pos, k));
+                    }
+                    cx += w;
+                }
+            }
+        }
         let ruler = egui::Rect::from_min_max(egui::pos2(tl.left(), full.top()), egui::pos2(tl.right(), full.top() + ROW_H));
         p.rect_filled(ruler, 0.0, TV_LANE);
         // bar numbers as in the original: every bar from 160 px per bar, every
@@ -2162,13 +2451,15 @@ impl App {
         let bar_px = bar as f32 * ppt;
         let step = if bar_px >= 159.0 { 1 } else if bar_px >= 19.0 { 4 } else { 16 };
         let markers = self.markers();
-        let mut b = (t0 as u32) / bar;
-        while x_of(b * bar) <= ruler.right() {
-            let xx = x_of(b * bar);
-            if b % step == 0 && xx >= ruler.left() {
-                p.text(egui::pos2(xx + 2.0, ruler.bottom() - 1.0), egui::Align2::LEFT_BOTTOM, format!("{}", b + 1), font.clone(), TV_RULER_TXT);
+        // the song's measures (time signature changes)
+        let tm = self.time_map();
+        let mut m = tm.to_mbc(t0 as u32).0;
+        while x_of(tm.from_mbc(m, 1, 0)) <= ruler.right() {
+            let xx = x_of(tm.from_mbc(m, 1, 0));
+            if (m - 1) % step == 0 && xx >= ruler.left() {
+                p.text(egui::pos2(xx + 2.0, ruler.bottom() - 1.0), egui::Align2::LEFT_BOTTOM, format!("{m}"), font.clone(), TV_RULER_TXT);
             }
-            b += 1;
+            m += 1;
         }
         for (t, name) in &markers {
             let xx = x_of(*t);
@@ -2194,13 +2485,13 @@ impl App {
         rp.rect_filled(egui::Rect::from_min_max(egui::pos2(tl.left(), rows_area.top()), rows_area.max), 0.0, TV_LANE);
         // vertical grid every bar (thinned)
         let gstep = ((10.0 / (bar as f32 * ppt)).ceil() as u32).max(1);
-        let mut b = (t0 as u32) / bar;
-        while x_of(b * bar) <= rows_area.right() {
-            if b % gstep == 0 {
-                let xx = x_of(b * bar);
+        let mut m = tm.to_mbc(t0 as u32).0;
+        while x_of(tm.from_mbc(m, 1, 0)) <= rows_area.right() {
+            if (m - 1) % gstep == 0 {
+                let xx = x_of(tm.from_mbc(m, 1, 0));
                 rp.line_segment([egui::pos2(xx, rows_area.top()), egui::pos2(xx, rows_area.bottom())], egui::Stroke::new(1.0_f32, TV_GRID));
             }
-            b += 1;
+            m += 1;
         }
         for r in 0..rows_fit.min(total_rows - first) {
             let row = first + r;
@@ -2209,7 +2500,7 @@ impl App {
             let lane = egui::Rect::from_min_max(egui::pos2(tl.left(), y), egui::pos2(tl.right(), y + row_h));
             rp.line_segment([lane.left_bottom(), lane.right_bottom()], egui::Stroke::new(1.0_f32, TV_GRID));
             let ti = vis.get(row).copied();
-            self.tv_row(&rp, ui, hdr, lane, row, ti, &aud, &x_of, bar);
+            self.tv_row(&rp, ui, hdr, lane, row, ti, &aud, &x_of, &tm);
             if ti.is_none() {
                 // empty pool row: it can take a paste (the track is created then)
                 let pool_ti = self.edit.len() + (row - vis.len());
@@ -2222,7 +2513,7 @@ impl App {
                 let resp = ui.interact(lane, ui.id().with(("tv_pool", row)), egui::Sense::click());
                 if let (true, Some(pos)) = (resp.clicked(), resp.interact_pointer_pos()) {
                     let tick = ((pos.x - lane.left()) / ppt + t0).max(0.0) as u32;
-                    self.paste_line = Some((pool_ti, tick / bar * bar));
+                    self.paste_line = Some((pool_ti, tm.bar_floor(tick)));
                     self.blk_sel.clear();
                 }
             }
@@ -2318,7 +2609,7 @@ impl App {
 
     #[allow(clippy::too_many_arguments)]
     fn tv_row(&mut self, p: &egui::Painter, ui: &egui::Ui, hdr: egui::Rect, lane: egui::Rect, row: usize, ti: Option<usize>,
-              aud: &[bool], x_of: &dyn Fn(u32) -> f32, bar: u32) {
+              aud: &[bool], x_of: &dyn Fn(u32) -> f32, tm: &xgworks_core::listev::TimeMap) {
         let font = egui::FontId::monospace(11.0);
         let sel = ti == Some(self.sel_track);
         // header cells
@@ -2358,6 +2649,10 @@ impl App {
         p.text(cells[2].center(), egui::Align2::CENTER_CENTER, format!("{}", (t.channel & 0x0F) + 1), font.clone(), Color32::WHITE);
         let name_col = if aud[ti] { Color32::WHITE } else { Color32::from_gray(0xB0) };
         p.text(cells[4].left_center() + egui::vec2(2.0, 0.0), egui::Align2::LEFT_CENTER, &t.name, font.clone(), name_col);
+        // Rec: the record track (red, as the original's record mark)
+        if self.rec_target() == Some(ti) {
+            p.circle_filled(cells[3].center(), 5.0, Color32::from_rgb(220, 30, 30));
+        }
         let (muted, solo) = self.flags[ti];
         if solo {
             p.rect_filled(cells[5].shrink(2.0), 0.0, Color32::from_rgb(214, 160, 40));
@@ -2381,7 +2676,7 @@ impl App {
         }
 
         // blocks
-        let blocks = track_blocks(t, bar);
+        let blocks = track_blocks(t, tm);
         let lp = ui.painter_at(lane);
         let mut blk_rects: Vec<(usize, egui::Rect)> = Vec::new();
         for (bi, blk) in blocks.iter().enumerate() {
@@ -2399,8 +2694,10 @@ impl App {
             } else {
                 icons::draw_block(&lp, ui.ctx(), r, color, self.blk_sel.contains(&(ti, bi)), tint);
             }
-            if !blk.name.is_empty() && x1 - x0 >= 40.0 {
-                lp.with_clip_rect(r).text(r.left_center() + egui::vec2(22.0, 0.0), egui::Align2::LEFT_CENTER, &blk.name, egui::FontId::monospace(11.0), Color32::WHITE);
+            if (!blk.name.is_empty() || blk.link.is_some()) && x1 - x0 >= 40.0 {
+                // a link block: an arrow and its stars before the name
+                let label = xgworks_core::links::label(blk);
+                lp.with_clip_rect(r).text(r.left_center() + egui::vec2(22.0, 0.0), egui::Align2::LEFT_CENTER, label, egui::FontId::monospace(11.0), Color32::WHITE);
             }
         }
         if let Some((pt, tick)) = self.paste_line {
@@ -2414,6 +2711,12 @@ impl App {
         // interaction: click selects, double-click opens the Piano Roll, S/M toggle
         let row_rect = egui::Rect::from_min_max(hdr.min, lane.max);
         let resp = ui.interact(row_rect, ui.id().with(("tv_row", ti)), egui::Sense::click());
+        if resp.secondary_clicked() {
+            if let Some(pos) = resp.interact_pointer_pos().filter(|p| cells[0].contains(*p)) {
+                self.trk_menu = Some((pos, ti));
+                self.sel_track = ti;
+            }
+        }
         if resp.clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 if lane.contains(pos) {
@@ -2423,7 +2726,12 @@ impl App {
                     match blk_rects.iter().rev().find(|(_, r)| r.contains(pos)) {
                         Some(&(bi, _)) => {
                             self.materialize_blocks(ti);
-                            if ctrl {
+                            if ctrl && resp.double_clicked() {
+                                // Ctrl + double click on the last block: it stays selected
+                                if !self.blk_sel.contains(&(ti, bi)) {
+                                    self.blk_sel.push((ti, bi));
+                                }
+                            } else if ctrl {
                                 if let Some(k) = self.blk_sel.iter().position(|&s| s == (ti, bi)) {
                                     self.blk_sel.remove(k);
                                 } else {
@@ -2435,12 +2743,14 @@ impl App {
                         }
                         None => {
                             let tick = ((pos.x - lane.left()) / self.px_per_tick + self.view_t0).max(0.0) as u32;
-                            self.paste_line = Some((ti, tick / bar * bar));
+                            self.paste_line = Some((ti, tm.bar_floor(tick)));
                             if !ctrl {
                                 self.blk_sel.clear();
                             }
                         }
                     }
+                } else if cells[3].contains(pos) {
+                    self.toggle_rec_track(ti);
                 } else if cells[5].contains(pos) {
                     self.flags[ti].1 = !self.flags[ti].1;
                 } else if cells[6].contains(pos) {
@@ -2477,7 +2787,7 @@ impl App {
         }
         if resp.double_clicked() {
             if let Some(pos) = resp.interact_pointer_pos() {
-                if !cells[5].contains(pos) && !cells[6].contains(pos) && !cells[7].contains(pos) {
+                if !cells[3].contains(pos) && !cells[5].contains(pos) && !cells[6].contains(pos) && !cells[7].contains(pos) {
                     self.open_track_editor(ti);
                 }
             }
@@ -2487,9 +2797,8 @@ impl App {
     /// A track without stored blocks shows one implicit block; turn it into a
     /// real one so block indices stay valid for selection and editing.
     fn materialize_blocks(&mut self, ti: usize) {
-        let bar = self.ppqn as u32 * 4;
         if self.edit[ti].blocks.is_empty() {
-            self.edit[ti].blocks = track_blocks(&self.edit[ti], bar);
+            self.edit[ti].blocks = track_blocks(&self.edit[ti], &self.time_map());
         }
     }
 
@@ -2498,16 +2807,16 @@ impl App {
         if !ctx.input(|i| i.focused) || ctx.wants_keyboard_input() || self.trns_edit.is_some() {
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::F2) && !i.modifiers.alt) {
             self.list_from_selection();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F3)) && self.sel_track < self.edit.len() {
+        if ctx.input(|i| i.key_pressed(egui::Key::F3) && !i.modifiers.alt) && self.sel_track < self.edit.len() {
             self.open_roll(self.sel_track);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F4)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::F4) && !i.modifiers.alt) {
             self.open_staff(self.sel_track);
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::F5) && !i.modifiers.alt) {
             self.open_drum(self.sel_track);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F6)) {
@@ -2543,7 +2852,7 @@ impl App {
         }
         if (k.copy || k.cut) && !self.blk_sel.is_empty() {
             let t0 = self.blk_sel.iter().map(|&(ti, bi)| self.edit[ti].blocks[bi].start).min().unwrap_or(0);
-            self.blk_clip = self.blk_sel.iter().map(|&(ti, bi)| ClipBlock::take(&self.edit[ti], bi, t0, ti)).collect();
+            self.blk_clip = self.blk_sel.iter().map(|&(ti, bi)| ClipBlock::take(&self.edit[ti], bi, t0, ti).as_copy()).collect();
             clip::announce(ctx, "blocks");
             self.status = format!("{} block(s) copied.", self.blk_clip.len());
         }
@@ -2894,6 +3203,19 @@ impl App {
     }
 
     /// The editor chosen in Preferences for a double-click on a track.
+    /// Window ▸ Close All: every editor window (the Track View stays).
+    fn close_all_windows(&mut self) {
+        self.open_rolls.clear();
+        self.open_lists.clear();
+        self.show_xg = false;
+        self.show_xgm = false;
+        self.show_mixer = false;
+        self.chords_win = None;
+        self.lyrics = None;
+        self.vh = None;
+        self.status = "All editor windows closed.".into();
+    }
+
     fn open_track_editor(&mut self, ti: usize) {
         match self.dbl_editor {
             1 => {
@@ -3074,7 +3396,7 @@ impl App {
         let master = self.master_track().unwrap_or(0);
         let fname = self.file_name.clone();
         let mut acts = Vec::new();
-        let open = sub_window(ctx, "chords", "Chords", [900.0, 560.0], |ui| acts = st.ui(ui, &self.edit, &tm, pos, playing, master, &fname));
+        let open = doc_window(ctx, "chords", "Chords", [900.0, 560.0], |ui| acts = st.ui(ui, &self.edit, &tm, pos, playing, master, &fname));
         for a in acts {
             match a {
                 chordwin::ChordAction::Edit(f) => {
@@ -3104,7 +3426,7 @@ impl App {
         let mut acts = Vec::new();
         let master = self.master_track().unwrap_or(0);
         let fname = self.file_name.clone();
-        let open = sub_window(ctx, "lyrics", "Lyrics / Karaoke", [900.0, 560.0], |ui| acts = st.ui(ui, &self.edit, &vis, &tm, pos, playing, master, &fname));
+        let open = doc_window(ctx, "lyrics", "Lyrics / Karaoke", [900.0, 560.0], |ui| acts = st.ui(ui, &self.edit, &vis, &tm, pos, playing, master, &fname));
         for a in acts {
             match a {
                 lyricwin::LyricAction::Edit(f) => {
@@ -3127,36 +3449,48 @@ impl App {
     }
 
     /// Staff window for track `i` (Window ▸ Staff, F4 in the Track View).
+    /// Blocks selected on several tracks (one of them `i`'s) open together
+    /// (Staff.hlp): the other tracks' staves are shown, `i` is edited.
     fn open_staff(&mut self, i: usize) {
         if i >= self.edit.len() {
             return;
         }
         self.sel_track = i;
         let info = self.staff_info(i);
-        self.open_rolls.push((self.next_roll_id, pianoroll::RollState::new_staff(i, info)));
+        let mut st = pianoroll::RollState::new_staff(i, info);
+        if self.blk_sel.iter().any(|b| b.0 == i) {
+            let mut others: Vec<usize> = self.blk_sel.iter().map(|b| b.0).filter(|&t| t != i && t < self.edit.len() && self.edit[t].track_type() != 2).collect();
+            others.sort();
+            others.dedup();
+            st.others = others.into_iter().map(|t| (t, None)).collect();
+        }
+        self.open_rolls.push((self.next_roll_id, st));
         self.next_roll_id += 1;
     }
 
-    /// Key / time signature at the song start (master track) and the clef for the track.
+    /// Track `i`'s staff with a Layout choice (None = by the notes).
+    fn layout_staff(&self, i: usize, layout: Option<staff::Clef>) -> staff::StaffInfo {
+        let mut info = self.staff_info(i);
+        if let Some(c) = layout {
+            info.clef = c;
+        }
+        info
+    }
+
+    /// Key / time signatures of the song (its start and the changes) and
+    /// the clef for the track.
     fn staff_info(&self, i: usize) -> staff::StaffInfo {
         let mut info = staff::StaffInfo::default();
-        let metas = self.edit.iter().flat_map(|t| t.others.iter());
-        let mut key_t = u32::MAX;
-        let mut ts_t = u32::MAX;
-        for e in metas {
+        let mut keys = Vec::new();
+        let mut sigs = Vec::new();
+        for e in self.edit.iter().flat_map(|t| t.others.iter()) {
             match e {
-                Event::Meta { t, mtype: 0x59, data } if data.len() >= 2 && *t < key_t => {
-                    key_t = *t;
-                    info.sf = (data[0] as i8).clamp(-7, 7);
-                }
-                Event::Meta { t, mtype: 0x58, data } if data.len() >= 2 && data[0] > 0 && *t < ts_t => {
-                    ts_t = *t;
-                    info.ts_num = data[0] as u32;
-                    info.ts_den = 1u32 << data[1].min(5);
-                }
+                Event::Meta { t, mtype: 0x59, data } if data.len() >= 2 => keys.push((*t, data[0] as i8)),
+                Event::Meta { t, mtype: 0x58, data } if data.len() >= 2 && data[0] > 0 => sigs.push((*t, data[0] as u32, 1u32 << data[1].min(5))),
                 _ => {}
             }
         }
+        info.set_changes(keys, sigs, self.ppqn.max(1) as u32);
         if let Some(t) = self.edit.get(i) {
             // guitar / bass (Track View Type: Gtr / Bass Tab) are written an octave up
             let kind = t.inst_type().to_be_bytes()[0];
@@ -3317,7 +3651,7 @@ impl App {
 
     /// Blocks of track `ti` grow (in whole bars) to cover the events they own.
     fn extend_blocks(&mut self, ti: usize) {
-        let bar = self.ppqn as u32 * 4;
+        let tm = self.time_map();
         let Some(t) = self.edit.get_mut(ti) else { return };
         if t.blocks.is_empty() {
             return;
@@ -3329,7 +3663,7 @@ impl App {
         }
         for (b, l) in t.blocks.iter_mut().zip(last) {
             if l > b.end {
-                b.end = (l + bar - 1) / bar * bar;
+                b.end = tm.bar_ceil(l);
             }
         }
     }
@@ -3430,8 +3764,28 @@ impl App {
         }
     }
 
+    /// Track Solo (Alt+S) / Track Mute (Alt+M) from an editor window
+    /// (Menu.hlp: the edited block's track, without going to the Track View).
+    pub(super) fn toggle_flag(&mut self, ti: usize, solo: bool) {
+        let Some(f) = self.flags.get_mut(ti) else { return };
+        let v = if solo { &mut f.1 } else { &mut f.0 };
+        *v = !*v;
+        let on = *v;
+        let name = self.edit.get(ti).map_or(String::new(), |t| t.name.clone());
+        self.status = format!("Track {} \"{}\": {} {}.", ti + 1, name, if solo { "solo" } else { "mute" }, if on { "on" } else { "off" });
+    }
+
     /// After the mixer wrote into the song: keep the per-track state in step.
     fn song_edited(&mut self) {
+        // link blocks play their real block's data (Track.hlp)
+        let sy = xgworks_core::links::sync_links(&mut self.edit);
+        if sy.removed > 0 {
+            self.blk_sel.clear();
+            self.status = format!("{} link block(s) deleted with their real block.", sy.removed);
+        }
+        if sy.edited > 0 {
+            self.status = "Unable to edit Link Block: edit its real block (or Realize the link first).".into();
+        }
         let n = self.edit.len();
         if self.flags.len() != n {
             self.flags.resize(n, (false, false));
@@ -3526,8 +3880,7 @@ impl TvGeo {
 impl App {
     /// The block of track `ti` under x (drawn extents, as the Track View draws them).
     fn block_at(&self, ti: usize, x: f32, g: &TvGeo) -> Option<usize> {
-        let bar = self.ppqn as u32 * 4;
-        let blocks = track_blocks(&self.edit[ti], bar);
+        let blocks = track_blocks(&self.edit[ti], &self.time_map());
         blocks.iter().enumerate().rev().find(|(_, b)| {
             let x0 = g.x_of(b.start);
             let x1 = g.x_of(b.end.max(b.start + 1)).max(x0 + 12.0);
@@ -3547,7 +3900,7 @@ impl App {
     }
 
     fn tv_tools(&mut self, ui: &egui::Ui, vis: &[usize], g: TvGeo) {
-        let bar = self.ppqn as u32 * 4;
+        let tm = self.time_map();
         let ctx = ui.ctx().clone();
         // tool cursors over the blocks, from XGworks.exe
         if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| g.lanes.contains(p)) && self.tv_menu.is_none() {
@@ -3563,12 +3916,28 @@ impl App {
         // right click: the tools pop-up menu (any tool)
         // (also on the track's columns: the whole row)
         if let Some(p) = ctx.input(|i| if i.pointer.secondary_clicked() { i.pointer.interact_pos() } else { None }) {
-            if g.lanes.y_range().contains(p.y) && p.x <= g.lanes.right() && p.x >= g.lanes.left() - TV_COLS.iter().map(|c| c.1).sum::<f32>() - 4.0 {
+            // on a block: the block pop-up menu (Track.hlp)
+            let on = g.lanes.contains(p).then(|| vis.get(g.row_at(p.y)).copied()).flatten().and_then(|ti| self.block_at(ti, p.x, &g).map(|bi| (ti, bi)));
+            if let Some((ti, bi)) = on {
+                self.materialize_blocks(ti);
+                if !self.blk_sel.contains(&(ti, bi)) {
+                    self.blk_sel = vec![(ti, bi)];
+                }
+                self.sel_track = ti;
+                self.blk_menu = Some((p, ti, bi));
+                self.tv_menu = None;
+            } else if g.lanes.y_range().contains(p.y) && p.x <= g.lanes.right() && p.x >= g.lanes.left() - TV_COLS.iter().map(|c| c.1).sum::<f32>() - 4.0 {
                 self.tv_menu = Some(p);
+                self.blk_menu = None;
             }
         }
         self.tv_tool_menu(&ctx, vis, g);
+        self.block_popup(&ctx);
+        self.trk_popup(&ctx);
+        self.hdr_popup(&ctx);
+        self.trk_dialogs(&ctx);
         if self.tv_tool == TvTool::Arrow {
+            self.tv_arrow(ui, vis, g);
             return;
         }
         let resp = ui.interact(g.lanes, ui.id().with("tv_tools"), egui::Sense::click_and_drag());
@@ -3604,7 +3973,7 @@ impl App {
         let white = egui::Stroke::new(1.0_f32, Color32::WHITE);
         match self.tv_drag {
             Some(TvDrag::Create { row, from, cur }) => {
-                let (s, e) = (from.min(cur) / bar * bar, (from.max(cur) / bar + 1) * bar);
+                let (s, e) = (tm.bar_floor(from.min(cur)), tm.next_bar(from.max(cur)));
                 let y = g.row_y(row);
                 p.rect_stroke(egui::Rect::from_min_max(egui::pos2(g.x_of(s), y + 4.0), egui::pos2(g.x_of(e), y + g.row_h - 4.0)), 0.0, white);
             }
@@ -3630,7 +3999,7 @@ impl App {
         }
         if resp.drag_stopped() {
             match self.tv_drag.take() {
-                Some(TvDrag::Create { row, from, cur }) => self.create_block(vis, row, from.min(cur) / bar * bar, (from.max(cur) / bar + 1) * bar),
+                Some(TvDrag::Create { row, from, cur }) => self.create_block(vis, row, tm.bar_floor(from.min(cur)), tm.next_bar(from.max(cur))),
                 Some(TvDrag::Resize { ti, bi, cur }) => {
                     let e = self.resize_end(ti, bi, cur);
                     if self.edit[ti].blocks[bi].end != e {
@@ -3677,17 +4046,20 @@ impl App {
                     self.song_edited();
                     self.status = "Block deleted.".into();
                 }
+                TvTool::Scissors if self.edit[ti].blocks[bi].link.is_some() => {
+                    self.status = "Unable on the Link Block.".into();
+                }
                 TvTool::Scissors => {
                     // split at the bar nearest to the click (bar units, Track.hlp)
                     let b = self.edit[ti].blocks[bi].clone();
-                    let at = ((g.tick_at(pos.x) + bar / 2) / bar) * bar;
+                    let at = tm.bar_round(g.tick_at(pos.x));
                     if at > b.start && at < b.end {
                         self.tv_snapshot("Divide Block");
                         self.edit[ti].blocks[bi].end = at;
-                        self.edit[ti].blocks.insert(bi + 1, xgworks_core::EditBlock { name: b.name.clone(), start: at, end: b.end, raw: Vec::new() });
+                        self.edit[ti].blocks.insert(bi + 1, xgworks_core::EditBlock { name: b.name.clone(), start: at, end: b.end, raw: Vec::new(), uid: 0, link: None });
                         self.blocks_changed(ti);
                         self.song_edited();
-                        self.status = format!("Block split at bar {}.", at / bar + 1);
+                        self.status = format!("Block split at bar {}.", tm.to_mbc(at).0);
                     }
                 }
                 TvTool::Bond => match self.bond_first {
@@ -3708,14 +4080,14 @@ impl App {
     /// New end of block `bi` dragged with the pencil to `cur`: bar units, not
     /// before its last event (Track.hlp), at least one bar.
     fn resize_end(&self, ti: usize, bi: usize, cur: u32) -> u32 {
-        let bar = self.ppqn as u32 * 4;
+        let tm = self.time_map();
         let t = &self.edit[ti];
         let b = &t.blocks[bi];
         let last = t.notes.iter().filter(|n| block_owner(&t.blocks, n.tick) == bi).map(|n| n.tick + 1)
             .chain(t.others.iter().filter(|e| block_owner(&t.blocks, e.t()) == bi).map(|e| e.t() + 1))
             .max().unwrap_or(0);
-        let min = ((last + bar - 1) / bar * bar).max(b.start + bar);
-        ((cur + bar / 2) / bar * bar).max(min)
+        let min = tm.bar_ceil(last).max(tm.next_bar(b.start));
+        tm.bar_round(cur).max(min)
     }
 
     /// Pencil on empty bars of `row`: a new empty block [s, e) (a pool row
@@ -3737,13 +4109,13 @@ impl App {
         };
         self.materialize_blocks(ti);
         let t = &mut self.edit[ti];
-        t.blocks.push(xgworks_core::EditBlock { name: String::new(), start: s, end: e, raw: Vec::new() });
+        t.blocks.push(xgworks_core::EditBlock { name: String::new(), start: s, end: e, raw: Vec::new(), uid: 0, link: None });
         t.blocks.sort_by_key(|b| b.start);
         self.blocks_changed(ti);
         self.sel_track = ti;
         self.song_edited();
-        let bar = self.ppqn as u32 * 4;
-        self.status = format!("New block: bars {}–{}.", s / bar + 1, e / bar);
+        let tm = self.time_map();
+        self.status = format!("New block: bars {}–{}.", tm.to_mbc(s).0, tm.to_mbc(e.saturating_sub(1)).0);
     }
 
     /// Join blocks `set` (indices, ascending) of track `ti` into the first:
@@ -3751,6 +4123,10 @@ impl App {
     /// in between that are not in `set` stay as they are (Track.hlp).
     fn join_blocks(&mut self, ti: usize, set: &[usize]) {
         if set.len() < 2 {
+            return;
+        }
+        if set.iter().any(|&k| self.edit[ti].blocks.get(k).is_some_and(|b| b.link.is_some())) {
+            self.status = "Unable on the Link Block.".into();
             return;
         }
         self.tv_snapshot("Connect Blocks");
@@ -3795,10 +4171,10 @@ impl App {
                 }
                 if ui.add_enabled(!self.blk_clip.is_empty(), egui::Button::new("Paste").frame(false)).clicked() {
                     // paste at the bar under the click, on that row's track
-                    let bar = self.ppqn as u32 * 4;
+                    let tm = self.time_map();
                     let row = g.row_at(at.y);
                     let ti = vis.get(row).copied().unwrap_or(self.edit.len() + (row - vis.len().min(row)));
-                    self.paste_line = Some((ti, g.tick_at(at.x) / bar * bar));
+                    self.paste_line = Some((ti, tm.bar_floor(g.tick_at(at.x))));
                     self.pending_paste = true;
                     close = true;
                 }
@@ -3919,6 +4295,7 @@ impl App {
         self.flags = perm.iter().map(|&o| self.flags.get(o).copied().unwrap_or((false, false))).collect();
         let map = |i: usize| new_of.get(i).copied().unwrap_or(i);
         self.sel_track = map(self.sel_track);
+        self.rec_sel = self.rec_sel.remap(map);
         for (_, st) in &mut self.open_rolls {
             st.track = map(st.track);
         }

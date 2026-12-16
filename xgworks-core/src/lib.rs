@@ -42,6 +42,9 @@ pub mod wave;
 pub mod swmix;
 pub mod artic;
 pub mod autoarr;
+pub mod links;
+pub mod twe;
+pub mod vts;
 mod xgunits_data;
 
 pub const TRACK_POOL: usize = 101; // fixed S4WT pool the XGworks loader expects
@@ -998,6 +1001,11 @@ pub struct EditBlock {
     pub end: u32,
     /// The 32-byte placement as loaded (unknown bytes are kept on save).
     pub raw: Vec<u8>,
+    /// The block's identity for link blocks (0 = none given yet).
+    pub uid: u32,
+    /// A link block (XGworks' CBlk type 2): no data of its own, it plays
+    /// the real block it points at (see `links`).
+    pub link: Option<links::BlockLink>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1157,7 +1165,7 @@ pub fn parse_s4wt_blocks(pay: &[u8]) -> Option<(String, Vec<(u32, EditBlock)>)> 
         let (start, end, idx) = (be_u32(pay, i + 2), be_u32(pay, i + 6), be_u32(pay, i + 10));
         i += 32;
         let bname = if i < pay.len() { read_cstring(pay, &mut i) } else { String::new() };
-        out.push((idx, EditBlock { name: bname, start, end, raw }));
+        out.push((idx, EditBlock { name: bname, start, end, raw, uid: 0, link: None }));
     }
     Some((name, out))
 }
@@ -1212,6 +1220,29 @@ fn edit_model_xws(data: &[u8]) -> (Vec<EditTrack>, u16) {
             _ => {}
         }
     }
+    // the real block of each S4WB: its placement of type 1, else the first
+    // one; the others are its link blocks (type 2)
+    let mut real_of: std::collections::HashMap<u32, (usize, usize)> = std::collections::HashMap::new();
+    for (k, pay) in s4wt.iter().enumerate() {
+        if let Some((_, pls)) = parse_s4wt_blocks(pay) {
+            for (j, (idx, b)) in pls.iter().enumerate() {
+                let typ1 = b.raw.first() == Some(&1);
+                match real_of.get(idx) {
+                    None => {
+                        real_of.insert(*idx, (k, j));
+                    }
+                    Some(&(rk, rj)) if typ1 => {
+                        let cur_typ1 = parse_s4wt_blocks(s4wt[rk]).and_then(|(_, p)| p.get(rj).map(|x| x.1.raw.first() == Some(&1))).unwrap_or(false);
+                        if !cur_typ1 {
+                            real_of.insert(*idx, (k, j));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut stars: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
     let mut out = Vec::new();
     for (k, pay) in s4wt.iter().enumerate() {
         let Some((name, pls)) = parse_s4wt_blocks(pay) else {
@@ -1228,7 +1259,14 @@ fn edit_model_xws(data: &[u8]) -> (Vec<EditTrack>, u16) {
             conductor: k == 0 && name.is_empty(),
             ..Default::default()
         };
-        for (idx, b) in pls {
+        for (j, (idx, mut b)) in pls.into_iter().enumerate() {
+            if real_of.get(&idx) == Some(&(k, j)) {
+                b.uid = idx + 1;
+            } else {
+                let n = stars.entry(idx).or_insert(0);
+                *n = n.saturating_add(1);
+                b.link = Some(links::BlockLink { src: idx + 1, stars: *n, last: None });
+            }
             if let Some(buf) = blocks.get(idx as usize) {
                 for e in parse_s4wb(buf) {
                     match e.shifted(b.start) {
@@ -1321,13 +1359,17 @@ pub fn write_xws(tracks: &[EditTrack], ppqn: u16) -> Vec<u8> {
     let tracks = &tracks[..];
     let mut blocks: Vec<Vec<u8>> = Vec::new();
     let mut s4wt: Vec<Vec<u8>> = Vec::new();
+    // link blocks: their placement gets the real block's S4WB index once known
+    let reals: std::collections::HashSet<u32> = tracks.iter().flat_map(|t| &t.blocks).filter(|b| b.link.is_none() && b.uid != 0).map(|b| b.uid).collect();
+    let mut uid_idx: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut patches: Vec<(usize, usize, u32)> = Vec::new();
     for t in tracks.iter() {
         // an unnamed track stays unnamed, as XGworks saves it
         let name = t.name.clone();
         let spans: Vec<EditBlock> = if t.blocks.is_empty() && t.notes.is_empty() && t.others.is_empty() {
             Vec::new() // a track without blocks (XGworks keeps such rows)
         } else if t.blocks.is_empty() {
-            vec![EditBlock { name: name.clone(), start: 0, end: edit_track_end(t), raw: Vec::new() }]
+            vec![EditBlock { name: name.clone(), start: 0, end: edit_track_end(t), raw: Vec::new(), uid: 0, link: None }]
         } else {
             t.blocks.clone()
         };
@@ -1346,7 +1388,22 @@ pub fn write_xws(tracks: &[EditTrack], ppqn: u16) -> Vec<u8> {
         rec[2] = t.channel & 0x0F;
         rec.extend(mfc_cstring(&name));
         for (b, evs) in spans.iter().zip(per.iter()) {
+            if let Some(src) = b.link.as_ref().map(|l| l.src).filter(|s| reals.contains(s)) {
+                // a link: no data of its own, type 2, the real block's index
+                let mut pl = if b.raw.len() == 32 { b.raw.clone() } else { vec![0u8; 32] };
+                pl[0] = 2;
+                pl[1] = 0;
+                pl[2..6].copy_from_slice(&b.start.to_be_bytes());
+                pl[6..10].copy_from_slice(&b.end.max(b.start).to_be_bytes());
+                patches.push((s4wt.len(), rec.len() + 10, src));
+                rec.extend(pl);
+                rec.extend(mfc_cstring(&b.name));
+                continue;
+            }
             let idx = blocks.len() as u32;
+            if b.link.is_none() && b.uid != 0 {
+                uid_idx.insert(b.uid, idx);
+            }
             let last = evs
                 .iter()
                 .map(|e| match e {
@@ -1359,7 +1416,7 @@ pub fn write_xws(tracks: &[EditTrack], ppqn: u16) -> Vec<u8> {
             blocks.push(encode_s4wb(evs));
             let mut pl = if b.raw.len() == 32 { b.raw.clone() } else { vec![0u8; 32] };
             // the block's type as loaded (`CBlk::GetType`), else 1
-            if pl[0] == 0 {
+            if pl[0] == 0 || pl[0] == 2 {
                 pl[0] = 1;
             }
             pl[1] = 0;
@@ -1370,6 +1427,10 @@ pub fn write_xws(tracks: &[EditTrack], ppqn: u16) -> Vec<u8> {
             rec.extend(mfc_cstring(&b.name));
         }
         s4wt.push(rec);
+    }
+    for (row, at, src) in patches {
+        let idx = uid_idx.get(&src).copied().unwrap_or(0);
+        s4wt[row][at..at + 4].copy_from_slice(&idx.to_be_bytes());
     }
     // the loaded song's unused rows as they were, then XGworks' new ones
     let kept = tracks.iter().map(|t| &t.empty_rows).find(|r| !r.is_empty());

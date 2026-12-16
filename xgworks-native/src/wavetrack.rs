@@ -11,18 +11,23 @@ use xgworks_core::wave::{self, Pcm, WaveEvent, WaveFile};
 use xgworks_core::{EditBlock, EditTrack, Event};
 
 impl App {
-    /// Decoded file for a WAVE event's path (cached).
-    fn wave_pcm(&mut self, tracks: &[EditTrack], path: &str) -> Option<Arc<Pcm>> {
-        if let Some(p) = self.wave_cache.get(path) {
-            return p.clone();
-        }
-        let bytes = wave::embedded(wave::song_waves(tracks), path)
+    /// A WAVE event's file: in the song, at its path, or beside the song.
+    pub(super) fn wave_bytes(&self, tracks: &[EditTrack], path: &str) -> Option<Vec<u8>> {
+        wave::embedded(wave::song_waves(tracks), path)
             .map(|f| f.data.clone())
             .or_else(|| crate::platform::read(std::path::Path::new(path)))
             .or_else(|| {
                 let dir = self.file_path.as_ref()?.parent()?.to_path_buf();
                 crate::platform::read(&dir.join(wave::base_name(path)))
-            });
+            })
+    }
+
+    /// Decoded file for a WAVE event's path (cached).
+    pub(super) fn wave_pcm(&mut self, tracks: &[EditTrack], path: &str) -> Option<Arc<Pcm>> {
+        if let Some(p) = self.wave_cache.get(path) {
+            return p.clone();
+        }
+        let bytes = self.wave_bytes(tracks, path);
         let pcm = bytes.and_then(|b| wave::decode_wav(&b)).map(Arc::new);
         self.wave_cache.insert(path.to_string(), pcm.clone());
         pcm
@@ -102,7 +107,7 @@ impl App {
                 t.set_wav_vol(100);
             }
             t.others.push(wave::wave_event(at, &WaveEvent { port: 0, gate, file: path.clone() }));
-            t.blocks.push(EditBlock { name: wave::base_name(&path).to_string(), start: at, end: at + gate, raw: Vec::new() });
+            t.blocks.push(EditBlock { name: wave::base_name(&path).to_string(), start: at, end: at + gate, raw: Vec::new(), uid: 0, link: None });
             t.blocks.sort_by_key(|b| b.start);
             self.wave_cache.insert(path, Some(Arc::new(pcm)));
             at += gate;
@@ -210,7 +215,7 @@ impl App {
         }
         t.others.push(wave::wave_event(from, &WaveEvent { port: 0, gate, file: path.clone() }));
         t.others.sort_by_key(|e| e.t());
-        t.blocks.push(EditBlock { name: name.trim_end_matches(".wav").to_string(), start: from, end: from + gate, raw: Vec::new() });
+        t.blocks.push(EditBlock { name: name.trim_end_matches(".wav").to_string(), start: from, end: from + gate, raw: Vec::new(), uid: 0, link: None });
         t.blocks.sort_by_key(|b| b.start);
         self.wave_cache.insert(path, Some(Arc::new(pcm.clone())));
         self.song_edited();

@@ -1,8 +1,7 @@
 //! Edit menu block commands (Menu.hlp "編集"): Create Block, Block Repeat,
 //! Block Move, Create Link Block, Rename Block — dialogs laid out like the
 //! original's (positions as measure / beat / clock), all undo-able.
-//! A link block is made as a copy of the block (this model has no shared
-//! block data); everything else works as in XGworks.
+//! A link block shares the data of its real block (`xgworks_core::links`).
 
 use super::{App, ClipBlock};
 use eframe::egui;
@@ -14,6 +13,11 @@ pub enum BlockDlg {
     Rename { ti: usize, bi: usize, name: String },
     /// Chord Repeat: the chords in from..to copied to `at`, `count` times.
     ChordRepeat { from: [u32; 3], to: [u32; 3], at: [u32; 3], count: u32 },
+    /// Repeat Style Block: the style blocks starting in from..to copied to `at`, `count` times.
+    StyleRepeat { from: [u32; 3], to: [u32; 3], at: [u32; 3], count: u32 },
+    /// The block's Properties (block pop-up menu): name, start, end; its
+    /// type and a link's parent block shown.
+    Props { ti: usize, bi: usize, name: String, start: [u32; 3], end: [u32; 3] },
 }
 
 fn loc(ui: &mut egui::Ui, label: &str, v: &mut [u32; 3]) {
@@ -28,7 +32,7 @@ fn loc(ui: &mut egui::Ui, label: &str, v: &mut [u32; 3]) {
 }
 
 impl App {
-    fn mbc(&self, t: u32) -> [u32; 3] {
+    pub(super) fn mbc(&self, t: u32) -> [u32; 3] {
         let (m, b, c) = self.time_map().to_mbc(t);
         [m, b, c]
     }
@@ -58,8 +62,22 @@ impl App {
             self.block_dlg = Some(BlockDlg::Move { absolute: true, pos: self.mbc(first), amount: 0 });
             ui.close_menu();
         }
-        if ui.add_enabled(sel, egui::Button::new("Create Link Block")).on_hover_text("A copy of each selected block right after it").clicked() {
+        if ui.add_enabled(sel, egui::Button::new("Create Link Block")).on_hover_text("A link block of each selected block right after it: no data of its own, it always plays the real block").clicked() {
             self.link_blocks();
+            ui.close_menu();
+        }
+        let links = self.blk_sel.iter().any(|&(ti, bi)| self.edit.get(ti).and_then(|t| t.blocks.get(bi)).is_some_and(|b| b.link.is_some()));
+        if ui.add_enabled(links, egui::Button::new("Realize Block")).on_hover_text("The selected link block(s) become real blocks with their own data").clicked() {
+            self.realize_blocks();
+            ui.close_menu();
+        }
+        if ui.add_enabled(links && self.blk_sel.len() == 1, egui::Button::new("Select Link Source")).on_hover_text("Selects the real block the link plays (edit that one)").clicked() {
+            let (ti, bi) = self.blk_sel[0];
+            if let Some((rt, rb)) = self.edit[ti].blocks[bi].link.as_ref().and_then(|l| xgworks_core::links::find_real(&self.edit, l.src)) {
+                self.blk_sel = vec![(rt, rb)];
+                self.sel_track = rt;
+                self.status = format!("Link source: \"{}\" on track {}.", self.edit[rt].blocks[rb].name, self.track_number(rt));
+            }
             ui.close_menu();
         }
         if ui.add_enabled(self.blk_sel.len() == 1, egui::Button::new("Rename Block…")).clicked() {
@@ -164,21 +182,38 @@ impl App {
         }
     }
 
-    fn link_blocks(&mut self) {
+    /// Create Link Block: a link of each selected block right after it.
+    pub(super) fn link_blocks(&mut self) {
         self.tv_snapshot("Create Link Block");
         let mut sel = self.blk_sel.clone();
         sel.sort_by(|a, b| b.cmp(a));
         let mut n = 0;
+        let mut new_sel = Vec::new();
         for (ti, bi) in sel {
-            let b = &self.edit[ti].blocks[bi];
-            let (start, end) = (b.start, b.end.max(b.start + 1));
-            let clip = ClipBlock::take(&self.edit[ti], bi, start, ti);
-            clip.paste(&mut self.edit[ti], end);
-            n += 1;
+            let Some(b) = self.edit.get(ti).and_then(|t| t.blocks.get(bi)) else { continue };
+            let at = b.end.max(b.start + 1);
+            if let Some(k) = xgworks_core::links::make_link(&mut self.edit, ti, bi, ti, at) {
+                new_sel.push((ti, k));
+                n += 1;
+            }
         }
-        self.blk_sel.clear();
+        self.blk_sel = new_sel;
         self.song_edited();
-        self.status = format!("{n} block(s) repeated after themselves.");
+        self.status = format!("{n} link block(s) created.");
+    }
+
+    /// Realize: the selected link blocks keep their data as real blocks.
+    pub(super) fn realize_blocks(&mut self) {
+        self.tv_snapshot("Realize Block");
+        let mut n = 0;
+        for &(ti, bi) in &self.blk_sel.clone() {
+            if self.edit.get(ti).and_then(|t| t.blocks.get(bi)).is_some_and(|b| b.link.is_some()) {
+                xgworks_core::links::realize(&mut self.edit[ti], bi);
+                n += 1;
+            }
+        }
+        self.song_edited();
+        self.status = format!("{n} link block(s) realized.");
     }
 
     /// The open block dialog (own window).
@@ -190,7 +225,22 @@ impl App {
             BlockDlg::Repeat { .. } => "Repeat",
             BlockDlg::Move { .. } => "Move Block",
             BlockDlg::Rename { .. } => "Rename Block",
-            BlockDlg::ChordRepeat { .. } => "Repeat",
+            BlockDlg::ChordRepeat { .. } | BlockDlg::StyleRepeat { .. } => "Repeat",
+            BlockDlg::Props { .. } => "Block Properties",
+        };
+        // the block's type and a link's parent (Track.hlp)
+        let (btype, parent) = match &d {
+            BlockDlg::Props { ti, bi, .. } => {
+                let b = self.edit.get(*ti).and_then(|t| t.blocks.get(*bi));
+                let wave = self.edit.get(*ti).is_some_and(|t| t.track_type() == 2);
+                let parent = b.and_then(|b| b.link.as_ref()).and_then(|l| xgworks_core::links::find_real(&self.edit, l.src)).map(|(rt, rb)| {
+                    let n = &self.edit[rt].blocks[rb].name;
+                    format!("{} (track {})", if n.is_empty() { "-" } else { n }, self.track_number(rt))
+                });
+                let t = if b.is_some_and(|b| b.link.is_some()) { "Link Block" } else if wave { "Wave Block" } else { "Sequence Block" };
+                (t.to_string(), parent.unwrap_or_else(|| "-".into()))
+            }
+            _ => (String::new(), String::new()),
         };
         let mut act = 0; // 1 ok, 2 apply (keep open), 3 cancel
         let ntracks = self.visible_tracks().len() as u32 + 30;
@@ -209,7 +259,7 @@ impl App {
                         loc(ui, "End", end);
                         ui.end_row();
                     }
-                    BlockDlg::Repeat { from, to, at, count } | BlockDlg::ChordRepeat { from, to, at, count } => {
+                    BlockDlg::Repeat { from, to, at, count } | BlockDlg::ChordRepeat { from, to, at, count } | BlockDlg::StyleRepeat { from, to, at, count } => {
                         loc(ui, "Copy from", from);
                         ui.end_row();
                         loc(ui, "Copy to", to);
@@ -232,6 +282,21 @@ impl App {
                         ui.add_enabled(!*absolute, egui::DragValue::new(amount).range(-999_999..=999_999));
                         ui.end_row();
                     }
+                    BlockDlg::Props { name, start, end, .. } => {
+                        ui.label("Block name");
+                        ui.add(egui::TextEdit::singleline(name).desired_width(200.0));
+                        ui.end_row();
+                        loc(ui, "Start", start);
+                        ui.end_row();
+                        loc(ui, "End", end);
+                        ui.end_row();
+                        ui.label("Block type");
+                        ui.label(&btype);
+                        ui.end_row();
+                        ui.label("Parent block");
+                        ui.label(&parent);
+                        ui.end_row();
+                    }
                     BlockDlg::Rename { name, .. } => {
                         ui.label("Block name");
                         let r = ui.add(egui::TextEdit::singleline(name).desired_width(200.0));
@@ -248,7 +313,7 @@ impl App {
                 if ui.button(egui::RichText::new("  OK  ").strong()).clicked() {
                     act = 1;
                 }
-                if matches!(d, BlockDlg::Move { .. }) && ui.button("Update").on_hover_text("Move and keep the dialog open").clicked() {
+                if matches!(d, BlockDlg::Move { .. } | BlockDlg::Props { .. }) && ui.button("Update").on_hover_text("Move and keep the dialog open").clicked() {
                     act = 2;
                 }
                 if ui.button("Cancel").clicked() {
@@ -285,7 +350,7 @@ impl App {
                 };
                 self.materialize_blocks(ti);
                 let t = &mut self.edit[ti];
-                t.blocks.push(xgworks_core::EditBlock { name: String::new(), start: s, end: e, raw: Vec::new() });
+                t.blocks.push(xgworks_core::EditBlock { name: String::new(), start: s, end: e, raw: Vec::new(), uid: 0, link: None });
                 t.blocks.sort_by_key(|b| b.start);
                 self.song_edited();
                 self.status = format!("Block created on track {track}.");
@@ -305,7 +370,7 @@ impl App {
                             let b = &self.edit[ti].blocks[bi];
                             b.start >= s && b.end.max(b.start) <= e
                         })
-                        .map(|bi| ClipBlock::take(&self.edit[ti], bi, s, ti))
+                        .map(|bi| ClipBlock::take(&self.edit[ti], bi, s, ti).as_copy())
                         .collect();
                     for k in 0..*count {
                         for c in &clips {
@@ -350,6 +415,14 @@ impl App {
                 self.song_edited();
                 self.status = format!("{} block(s) moved.", clips.len());
             }
+            BlockDlg::StyleRepeat { from, to, at, count } => {
+                let (s, e, a) = (self.tick_of(*from), self.tick_of(*to), self.tick_of(*at));
+                if e <= s {
+                    return;
+                }
+                let n = self.style_repeat(s, e, a, *count);
+                self.status = if n == 0 { "No style blocks start in that range.".into() } else { format!("{n} style block(s) copied {count}×.") };
+            }
             BlockDlg::ChordRepeat { from, to, at, count } => {
                 let (s, e, a) = (self.tick_of(*from), self.tick_of(*to), self.tick_of(*at));
                 let Some(m) = self.master_track() else { return };
@@ -377,6 +450,38 @@ impl App {
                 }
                 self.song_edited();
                 self.status = format!("{} chords copied {count}×.", chords.len());
+            }
+            BlockDlg::Props { ti, bi, name, start, end } => {
+                let (ti, bi) = (*ti, *bi);
+                if !self.edit.get(ti).is_some_and(|t| bi < t.blocks.len()) {
+                    return;
+                }
+                let (s, e) = (self.tick_of(*start), self.tick_of(*end));
+                let b = self.edit[ti].blocks[bi].clone();
+                if e <= s {
+                    self.status = "The end must be after the start.".into();
+                    return;
+                }
+                if (b.name.as_str(), b.start, b.end) == (name.as_str(), s, e) {
+                    return;
+                }
+                self.tv_snapshot("Block Properties");
+                // a new start moves the block with its data; the end is its length
+                if s != b.start {
+                    let c = ClipBlock::take(&self.edit[ti], bi, b.start, ti);
+                    ClipBlock::remove(&mut self.edit[ti], bi);
+                    let k = c.paste(&mut self.edit[ti], s);
+                    self.edit[ti].blocks[k].end = e;
+                    self.edit[ti].blocks[k].name = name.clone();
+                    if let Some(BlockDlg::Props { bi: dbi, .. }) = &mut self.block_dlg {
+                        *dbi = k;
+                    }
+                    self.blk_sel = vec![(ti, k)];
+                } else {
+                    self.edit[ti].blocks[bi].end = e;
+                    self.edit[ti].blocks[bi].name = name.clone();
+                }
+                self.song_edited();
             }
             BlockDlg::Rename { ti, bi, name } => {
                 if self.edit.get(*ti).is_some_and(|t| *bi < t.blocks.len()) {

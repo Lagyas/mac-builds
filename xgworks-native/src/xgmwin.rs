@@ -352,7 +352,7 @@ impl App {
         let active_name = rows.get(active.wrapping_sub(first)).map(|r| r.0.clone());
         let mut page = self.xgm.page;
         let mut new_active = None;
-        let open = sub_window(ctx, "xgm", &title, [900.0, 560.0], |ui| {
+        let open = super::doc_window(ctx, "xgm", &title, [900.0, 560.0], |ui| {
             let panel = egui::Frame::none().fill(w::PANEL).inner_margin(egui::Margin::same(8.0)).rounding(4.0);
             panel.show(ui, |ui| {
                 ui.visuals_mut().override_text_color = Some(w::TEXT);

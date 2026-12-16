@@ -224,6 +224,10 @@ impl App {
                 self.locate(t);
                 ui.close_menu();
             }
+            // the master track's menu (Track.hlp), its row being the ruler here
+            ui.separator();
+            ui.label(egui::RichText::new("Master Track").strong());
+            self.master_menu_items(ui);
         });
         let r = resp.rect;
         let p = ui.painter_at(r);
